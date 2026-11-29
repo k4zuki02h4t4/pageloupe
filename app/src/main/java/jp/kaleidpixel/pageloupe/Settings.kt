@@ -160,4 +160,188 @@ object Settings {
             .putBoolean(KEY_CLEAR_LOGS, sel.logs)
             .apply()
     }
+
+    // -- Ad blocking (adblock-spec.md sections 4 and 5) ------
+    //
+    // The stored states AdBlockState.derive reads. Consent is
+    // recorded per DISTRIBUTOR HOST (spec section 5.1): a list
+    // whose host is not in the consented set is never fetched.
+
+    private const val KEY_ADBLOCK_ON = "adblock_on"
+    private const val KEY_ADBLOCK_AUTO_UPDATE = "adblock_auto_update"
+    private const val KEY_ADBLOCK_CONSENT_GIVEN = "adblock_consent_given"
+    private const val KEY_ADBLOCK_JOB_SPEC_VERSION = "adblock_job_spec_version"
+    private const val KEY_ADBLOCK_CONSENTED_HOSTS = "adblock_consented_hosts"
+    private const val KEY_ADBLOCK_ENABLED_LISTS = "adblock_enabled_lists"
+    private const val KEY_ADBLOCK_EXCEPTIONS = "adblock_exceptions"
+    private const val KEY_ADBLOCK_USER_LISTS = "adblock_user_lists"
+    private const val KEY_ADBLOCK_USER_LIST_SEQ = "adblock_user_list_seq"
+
+    /** The master switch. Default OFF: a device that has
+     * never enabled blocking behaves exactly as before the
+     * feature existed (spec section 4.1). */
+    fun adBlockOn(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ADBLOCK_ON, false)
+
+    fun setAdBlockOn(ctx: Context, value: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ADBLOCK_ON, value).apply()
+    }
+
+    /** Periodic list updates. Default ON (spec section 4.1). */
+    fun adBlockAutoUpdate(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ADBLOCK_AUTO_UPDATE, true)
+
+    fun setAdBlockAutoUpdate(ctx: Context, value: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ADBLOCK_AUTO_UPDATE, value).apply()
+    }
+
+    /**
+     * Whether the section 5.1 first-enable disclosure was
+     * accepted. This is a SEPARATE fact from the per-distributor
+     * consent set below (review SEN-5/SEC-6): consenting to one
+     * distributor from the settings page must not silently
+     * stand in for the first-enable disclosure that covers the
+     * whole default set. AdBlockState's `consented` reads this
+     * flag, never the set's emptiness.
+     */
+    fun adBlockConsentGiven(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ADBLOCK_CONSENT_GIVEN, false)
+
+    fun setAdBlockConsentGiven(ctx: Context, value: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ADBLOCK_CONSENT_GIVEN, value).apply()
+    }
+
+    /** The job-definition version the scheduler was last
+     * reconciled with; a bump re-registers the job so new
+     * constraints reach devices that already have it. */
+    fun adBlockJobSpecVersion(ctx: Context): Int =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_ADBLOCK_JOB_SPEC_VERSION, 0)
+
+    fun setAdBlockJobSpecVersion(ctx: Context, value: Int) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_ADBLOCK_JOB_SPEC_VERSION, value).apply()
+    }
+
+    /** Distributor hosts the user has consented to contact.
+     * The fetch gate only: a list whose host is not in this
+     * set is never fetched (spec section 5.1). */
+    fun adBlockConsentedHosts(ctx: Context): Set<String> =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_ADBLOCK_CONSENTED_HOSTS, emptySet())
+            ?.toSet() ?: emptySet()
+
+    fun addAdBlockConsentedHosts(ctx: Context, hosts: Collection<String>) {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val merged = (p.getStringSet(KEY_ADBLOCK_CONSENTED_HOSTS, emptySet())
+            ?: emptySet()).toMutableSet()
+        merged.addAll(hosts)
+        p.edit().putStringSet(KEY_ADBLOCK_CONSENTED_HOSTS, merged).apply()
+    }
+
+    /**
+     * The catalog/user list ids currently enabled, or null
+     * when the user has never turned blocking on (the engine
+     * then seeds the default set at first enable). Stored as
+     * a set; MERGE ORDER is not kept here -- the engine
+     * orders by catalog order (defaults, regions in catalog
+     * order, extras, then user lists in addition order), per
+     * spec section 4.2.
+     */
+    fun adBlockEnabledLists(ctx: Context): Set<String>? {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!p.contains(KEY_ADBLOCK_ENABLED_LISTS)) return null
+        return p.getStringSet(KEY_ADBLOCK_ENABLED_LISTS, emptySet())
+            ?.toSet() ?: emptySet()
+    }
+
+    fun setAdBlockEnabledLists(ctx: Context, ids: Set<String>) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putStringSet(KEY_ADBLOCK_ENABLED_LISTS, ids).apply()
+    }
+
+    /** Per-site OFF hosts (top-level host unit, spec section
+     * 5.2). Cleared together with the other site settings by
+     * the clear-data page. */
+    fun adBlockExceptions(ctx: Context): Set<String> =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_ADBLOCK_EXCEPTIONS, emptySet())
+            ?.toSet() ?: emptySet()
+
+    fun setAdBlockException(ctx: Context, host: String, off: Boolean) {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val set = (p.getStringSet(KEY_ADBLOCK_EXCEPTIONS, emptySet())
+            ?: emptySet()).toMutableSet()
+        if (off) set.add(host) else set.remove(host)
+        p.edit().putStringSet(KEY_ADBLOCK_EXCEPTIONS, set).apply()
+    }
+
+    fun clearAdBlockExceptions(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_ADBLOCK_EXCEPTIONS).apply()
+    }
+
+    /** A user-added list (spec section 3.3: https only, at
+     * most five). [id] is generated ("user-1", "user-2", ...)
+     * and doubles as the blocked-header attribution. */
+    data class UserList(val id: String, val name: String, val url: String)
+
+    const val MAX_USER_LISTS = 5
+
+    fun adBlockUserLists(ctx: Context): List<UserList> {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_ADBLOCK_USER_LISTS, null) ?: return emptyList()
+        return raw.split('\n').mapNotNull { line ->
+            val parts = line.split('\t')
+            if (parts.size != 3) {
+                null
+            } else {
+                UserList(parts[0], parts[1], parts[2])
+            }
+        }
+    }
+
+    /** Adds a user list; null when the cap is reached or the
+     * URL is not an https URL. Adding IS the consent for that
+     * distributor (spec section 3.3), so the caller records
+     * the host alongside. */
+    fun addAdBlockUserList(ctx: Context, name: String, url: String): UserList? {
+        if (!url.startsWith("https://")) return null
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val current = adBlockUserLists(ctx)
+        if (current.size >= MAX_USER_LISTS) return null
+        val seq = p.getInt(KEY_ADBLOCK_USER_LIST_SEQ, 0) + 1
+        val entry = UserList(
+            id = "user-$seq",
+            name = name.replace('\t', ' ').replace('\n', ' ')
+                .take(64).ifBlank { url },
+            url = url,
+        )
+        val joined = (current + entry)
+            .joinToString("\n") { "${it.id}\t${it.name}\t${it.url}" }
+        p.edit()
+            .putInt(KEY_ADBLOCK_USER_LIST_SEQ, seq)
+            .putString(KEY_ADBLOCK_USER_LISTS, joined)
+            .apply()
+        return entry
+    }
+
+    fun removeAdBlockUserList(ctx: Context, id: String) {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val remaining = adBlockUserLists(ctx).filter { it.id != id }
+        p.edit()
+            .putString(
+                KEY_ADBLOCK_USER_LISTS,
+                remaining.joinToString("\n") {
+                    "${it.id}\t${it.name}\t${it.url}"
+                },
+            )
+            .apply()
+    }
 }

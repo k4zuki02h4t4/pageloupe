@@ -57,8 +57,14 @@ object SecretProfile {
     fun applyTo(webView: WebView, secret: Boolean): Boolean {
         val name = SecretProfilePolicy.profileNameFor(secret, isSupported()) ?: return false
         return try {
-            ProfileStore.getInstance().getOrCreateProfile(name)
+            val profile = ProfileStore.getInstance().getOrCreateProfile(name)
             WebViewCompat.setProfile(webView, name)
+            // Ad blocking's Service Worker path follows the
+            // profile: register its client (a fresh or
+            // recreated profile starts with none). Best-effort
+            // inside AdBlockIntercept; a failure there never
+            // fails the profile application.
+            AdBlockIntercept.registerProfile(profile)
             DebugLog.log("tab", "secret profile applied")
             true
         } catch (t: Throwable) {
@@ -66,6 +72,30 @@ object SecretProfile {
             // broken — but the caller reports it (see class docs).
             DebugLog.log("tab", "secret profile apply failed: ${t.javaClass.simpleName}")
             false
+        }
+    }
+
+    /**
+     * Registers the ad-block Service Worker client for the
+     * EXISTING secret profile, without touching any WebView:
+     * for secret tabs created before the ad-block consent
+     * existed (registration is consent-gated, so theirs was
+     * skipped at creation). Best-effort; never creates the
+     * profile.
+     */
+    fun registerAdBlockClient() {
+        if (!isSupported()) return
+        try {
+            val profile = ProfileStore.getInstance()
+                .getProfile(SecretProfilePolicy.SECRET_PROFILE_NAME)
+                ?: return
+            AdBlockIntercept.registerProfile(profile)
+        } catch (t: Throwable) {
+            DebugLog.log(
+                "tab",
+                "secret profile SW registration failed: " +
+                    t.javaClass.simpleName,
+            )
         }
     }
 

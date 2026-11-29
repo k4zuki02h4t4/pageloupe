@@ -37,6 +37,13 @@
         <exclude domain="file" path="thumbnails/" />
         <exclude domain="file" path="logs/" />
         <exclude domain="file" path="console-logs/" />
+        <!-- The ad-block store (raw filter lists, the compiled
+             set, fetch validators): third-party data fetched
+             under a consent the backup does not carry, so a
+             restored device must refetch under its own consent
+             rather than inherit the state (ad-block review
+             SEN-13). -->
+        <exclude domain="file" path="adblock/" />
         <!-- Mirrored from device-transfer (audit hardening):
              if allowBackup is ever enabled, the cloud side must
              not become the one path the WebView data and the
@@ -70,6 +77,7 @@
         <exclude domain="file" path="thumbnails/" />
         <exclude domain="file" path="logs/" />
         <exclude domain="file" path="console-logs/" />
+        <exclude domain="file" path="adblock/" />
         <exclude domain="root" path="app_webview/" />
         <exclude domain="external" path="logs/" />
         <exclude domain="external" path="console-logs/" />

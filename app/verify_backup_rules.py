@@ -24,10 +24,14 @@ Checks (fail closed; every problem is reported):
      plus ".xml") under the sharedpref domain;
    - the ML Kit datatransport database and its -journal /
      -wal / -shm side files under the database domain
-     (names pinned here: they are the library's, not ours).
+     (names pinned here: they are the library's, not ours);
+   - the ad-block store directory (AdBlockStore's filesDir
+     child name plus "/") under the file domain: the lists
+     are fetched under a per-device consent a backup does
+     not carry (ad-block review SEN-13).
 
 Usage:
-    verify_backup_rules.py RULES_XML MAINACTIVITY_KT SETTINGS_KT ATOMIC_KT
+    verify_backup_rules.py RULES_XML MAINACTIVITY_KT SETTINGS_KT ATOMIC_KT ADBLOCKSTORE_KT
     verify_backup_rules.py --selftest
 """
 
@@ -46,7 +50,8 @@ DATABASE_NAMES = [
 STATE_CONSTANTS = ["HISTORY_FILE_NAME", "TAB_SESSION_FILE_NAME", "BOOKMARKS_FILE_NAME"]
 
 
-def derive_requirements(main_activity: str, settings: str, atomic: str):
+def derive_requirements(main_activity: str, settings: str, atomic: str,
+                        adblock_store: str):
     """Read the names the rules must cover out of the sources.
 
     Returns (required, problems): required is a set of
@@ -87,6 +92,12 @@ def derive_requirements(main_activity: str, settings: str, atomic: str):
     for name in DATABASE_NAMES:
         required.add(("database", name))
 
+    m = re.search(r'File\(ctx\.filesDir,\s*"([^"]+)"\)', adblock_store)
+    if m:
+        required.add(("file", m.group(1) + "/"))
+    else:
+        problems.append("AdBlockStore.kt: store directory not found")
+
     return required, problems
 
 
@@ -110,9 +121,11 @@ def parse_sections(rules_xml: str):
     return sections
 
 
-def check(rules_xml: str, main_activity: str, settings: str, atomic: str):
+def check(rules_xml: str, main_activity: str, settings: str, atomic: str,
+          adblock_store: str):
     """All problems with the given sources (empty = pass)."""
-    required, problems = derive_requirements(main_activity, settings, atomic)
+    required, problems = derive_requirements(
+        main_activity, settings, atomic, adblock_store)
     try:
         sections = parse_sections(rules_xml)
     except (ET.ParseError, ValueError) as e:
@@ -133,12 +146,14 @@ def check(rules_xml: str, main_activity: str, settings: str, atomic: str):
     return problems
 
 
-def run(rules_path: Path, main_path: Path, settings_path: Path, atomic_path: Path) -> int:
+def run(rules_path: Path, main_path: Path, settings_path: Path,
+        atomic_path: Path, adblock_path: Path) -> int:
     problems = check(
         rules_path.read_text(encoding="utf-8"),
         main_path.read_text(encoding="utf-8"),
         settings_path.read_text(encoding="utf-8"),
         atomic_path.read_text(encoding="utf-8"),
+        adblock_path.read_text(encoding="utf-8"),
     )
     if problems:
         for p in problems:
@@ -161,6 +176,7 @@ val target = java.io.File(file.parentFile, file.name + ".corrupt")
 """
 FAKE_SETTINGS = 'private const val PREFS = "pageloupe_settings"'
 FAKE_ATOMIC = 'val tmp = File(target.parentFile, target.name + ".tmp")'
+FAKE_ADBLOCK = 'private fun dir(ctx: Context): File = File(ctx.filesDir, "adblock")'
 
 
 def fake_rules(excludes):
@@ -176,13 +192,14 @@ def fake_rules(excludes):
 
 
 def selftest() -> int:
-    required, problems = derive_requirements(FAKE_MAIN, FAKE_SETTINGS, FAKE_ATOMIC)
+    required, problems = derive_requirements(
+        FAKE_MAIN, FAKE_SETTINGS, FAKE_ATOMIC, FAKE_ADBLOCK)
     assert not problems, problems
     cases = []
 
     def case(name, rules, main=FAKE_MAIN, settings=FAKE_SETTINGS,
-             atomic=FAKE_ATOMIC, expect_ok=True):
-        cases.append((name, rules, main, settings, atomic, expect_ok))
+             atomic=FAKE_ATOMIC, adblock=FAKE_ADBLOCK, expect_ok=True):
+        cases.append((name, rules, main, settings, atomic, adblock, expect_ok))
 
     case("complete rules pass", fake_rules(sorted(required)))
     case(
@@ -204,6 +221,17 @@ def selftest() -> int:
         "a missing datatransport side file fails",
         fake_rules(sorted(
             required - {("database", "com.google.android.datatransport.events-wal")})),
+        expect_ok=False,
+    )
+    case(
+        "a missing adblock directory exclusion fails",
+        fake_rules(sorted(required - {("file", "adblock/")})),
+        expect_ok=False,
+    )
+    case(
+        "an underivable adblock directory fails closed",
+        fake_rules(sorted(required)),
+        adblock="object AdBlockStore {}",
         expect_ok=False,
     )
     asymmetric = (
@@ -235,8 +263,8 @@ def selftest() -> int:
     )
 
     failures = 0
-    for name, rules, main, settings, atomic, expect_ok in cases:
-        got = check(rules, main, settings, atomic)
+    for name, rules, main, settings, atomic, adblock, expect_ok in cases:
+        got = check(rules, main, settings, atomic, adblock)
         ok = not got
         if ok != expect_ok:
             failures += 1
@@ -253,7 +281,7 @@ def selftest() -> int:
 def main(argv):
     if argv == ["--selftest"]:
         return selftest()
-    if len(argv) != 4:
+    if len(argv) != 5:
         print(__doc__)
         return 2
     return run(*(Path(a) for a in argv))

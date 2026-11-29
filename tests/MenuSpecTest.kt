@@ -44,7 +44,7 @@ fun main() {
         "list structure",
         MenuSpec.ITEMS.map { tag(it) } == listOf(
             "A", "P", "A", "|",
-            "A", "A", "A", "C", "|",
+            "A", "A", "A", "C", "C", "|",
             "A", "C", "C", "A", "|",
             "A", "A",
         )
@@ -53,7 +53,7 @@ fun main() {
         "list labels",
         MenuSpec.ITEMS.map { labelOf(it) } == listOf(
             "閲覧履歴", "ダウンロード", "ブックマーク", "",
-            "ページ内検索", "翻訳", "ダイアログの抑止を解除", "デスクトップサイト", "",
+            "ページ内検索", "翻訳", "ダイアログの抑止を解除", "デスクトップサイト", "広告ブロック", "",
             "DevTools を開く", "リモートデバッグ", "コンソールログの記録", "コンソールログ書き出し", "",
             "設定", "終了",
         )
@@ -69,11 +69,11 @@ fun main() {
             )
     )
     check(
-        "checkbox items are the three ON/OFF settings",
+        "checkbox items are the ON/OFF settings",
         MenuSpec.ITEMS.filterIsInstance<MenuSpec.Checkbox>().map { it.id } ==
             listOf(
-                MenuSpec.CheckboxId.DESKTOP, MenuSpec.CheckboxId.REMOTE_DEBUG,
-                MenuSpec.CheckboxId.CONSOLE_RECORD,
+                MenuSpec.CheckboxId.DESKTOP, MenuSpec.CheckboxId.AD_BLOCK,
+                MenuSpec.CheckboxId.REMOTE_DEBUG, MenuSpec.CheckboxId.CONSOLE_RECORD,
             )
     )
     check(

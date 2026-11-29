@@ -10,5 +10,6 @@
 # a silent merge result. Sorted order does not matter (the
 # gate compares sets).
 jp.kaleidpixel.pageloupe.MainActivity exported=true
+jp.kaleidpixel.pageloupe.AdBlockJobService exported=false
 com.google.android.gms.common.api.GoogleApiActivity exported=false
 com.google.mlkit.common.internal.MlKitComponentDiscoveryService exported=false

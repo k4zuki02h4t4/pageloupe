@@ -30,8 +30,8 @@ android {
         applicationId = "jp.kaleidpixel.pageloupe"
         minSdk = 33
         targetSdk = 34
-        versionCode = 116
-        versionName = "0.44.3"
+        versionCode = 117
+        versionName = "0.45.0"
 
         // Only the owner's device ABI ships (docs/dependencies.md):
         // the ML Kit AARs carry four ABIs of native engines, and the
@@ -630,6 +630,17 @@ val unitTestSuites = listOf(
     UnitTestSuite("DevToolsProxyGate", "tests.DevToolsProxyGateTestKt", false, false),
     UnitTestSuite("ExportController", "tests.ExportControllerTestKt", false, false),
     UnitTestSuite("TranslateScriptContract", "tests.TranslateScriptContractTestKt", false, false),
+    UnitTestSuite("PublicSuffixList", "tests.PublicSuffixListTestKt", false, false),
+    UnitTestSuite("FilterListParser", "tests.FilterListParserTestKt", false, false),
+    UnitTestSuite("AdBlockPolicy", "tests.AdBlockPolicyTestKt", false, false),
+    UnitTestSuite("FilterSetCompiler", "tests.FilterSetCompilerTestKt", false, false),
+    UnitTestSuite("AdBlockCatalog", "tests.AdBlockCatalogTestKt", false, false),
+    UnitTestSuite("AdBlockState", "tests.AdBlockStateTestKt", false, false),
+    UnitTestSuite("AdBlockResponses", "tests.AdBlockResponsesTestKt", false, false),
+    UnitTestSuite("AdBlockUpdatePlan", "tests.AdBlockUpdatePlanTestKt", false, false),
+    UnitTestSuite("AdBlockCompileLoop", "tests.AdBlockCompileLoopTestKt", false, false),
+    UnitTestSuite("AdBlockFetcher", "tests.AdBlockFetcherTestKt", false, true),
+    UnitTestSuite("AdBlockCodec", "tests.AdBlockCodecTestKt", false, false),
 )
 
 // The suite list above is hand-maintained; this guard keeps it
@@ -778,6 +789,7 @@ val verifyBackupRules = tasks.register<Exec>("verifyBackupRules") {
         file("src/main/java/jp/kaleidpixel/pageloupe/MainActivity.kt"),
         file("src/main/java/jp/kaleidpixel/pageloupe/Settings.kt"),
         file("src/main/java/jp/kaleidpixel/pageloupe/AtomicFileWrite.kt"),
+        file("src/main/java/jp/kaleidpixel/pageloupe/AdBlockStore.kt"),
     )
 }
 val verifyBackupRulesSelfTest = tasks.register<Exec>("verifyBackupRulesSelfTest") {

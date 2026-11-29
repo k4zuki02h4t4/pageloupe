@@ -41,6 +41,10 @@ package jp.kaleidpixel.pageloupe
  *   it is the explicit release for a choice the
  *   suppressed dialogs themselves can no longer offer to
  *   undo, so the menu is where it lives.
+ * - The ad-block item (2026-11-29) is the feature's global
+ *   switch: turning it on the first time runs the consent
+ *   and first-fetch flow instead of flipping directly (spec
+ *   adblock-spec.md section 5.1).
  *
  * Items that used to be in the menu but are not in this spec
  * (new tab, reload, about) keep their features; they are simply
@@ -51,12 +55,12 @@ object MenuSpec {
     enum class Icon {
         HISTORY, DOWNLOAD, BOOKMARK, SEARCH, LANGUAGES, MONITOR,
         CODE, MONITOR_SMARTPHONE, FILE_TEXT, FILE_UP, SHARE_2, SETTINGS, POWER,
-        MESSAGE_SQUARE_OFF,
+        MESSAGE_SQUARE_OFF, SHIELD,
         ARROW_LEFT, HOME, ARROW_RIGHT, BOOKMARK_PLUS, BOOKMARK_MINUS,
     }
 
     enum class ActionId { HISTORY, BOOKMARKS, FIND, TRANSLATE, RELEASE_DIALOG_SUPPRESSION, DEVTOOLS, CONSOLE_EXPORT_PAGE, SETTINGS, EXIT }
-    enum class CheckboxId { DESKTOP, REMOTE_DEBUG, CONSOLE_RECORD }
+    enum class CheckboxId { DESKTOP, AD_BLOCK, REMOTE_DEBUG, CONSOLE_RECORD }
     enum class PlaceholderId { DOWNLOADS }
     enum class FooterId { BACK, HOME, FORWARD, BOOKMARK_TOGGLE, SHARE }
 
@@ -76,6 +80,7 @@ object MenuSpec {
         Action(ActionId.TRANSLATE, "翻訳", Icon.LANGUAGES),
         Action(ActionId.RELEASE_DIALOG_SUPPRESSION, "ダイアログの抑止を解除", Icon.MESSAGE_SQUARE_OFF),
         Checkbox(CheckboxId.DESKTOP, "デスクトップサイト", Icon.MONITOR),
+        Checkbox(CheckboxId.AD_BLOCK, "広告ブロック", Icon.SHIELD),
         Separator,
         Action(ActionId.DEVTOOLS, "DevTools を開く", Icon.CODE),
         Checkbox(CheckboxId.REMOTE_DEBUG, "リモートデバッグ", Icon.MONITOR_SMARTPHONE),

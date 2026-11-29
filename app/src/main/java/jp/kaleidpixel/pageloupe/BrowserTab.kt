@@ -22,9 +22,11 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebChromeClient.FileChooserParams
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 
 class BrowserTab(
     private val ctx: Context,
@@ -232,6 +234,19 @@ class BrowserTab(
     var secretProfileApplied: Boolean = false
         private set
 
+    /** Registers the ad-block Service Worker client for the
+     * secret profile after the ad-block consent appears:
+     * registration is consent-gated, so a secret tab created
+     * BEFORE the first consent has no client until this runs
+     * (review round 2, senior minor). The profile itself is
+     * already assigned to this WebView; only the missing
+     * registration is filled in. */
+    fun refreshSecretProfileRegistration() {
+        if (secret && secretProfileApplied) {
+            SecretProfile.registerAdBlockClient()
+        }
+    }
+
     val webView: WebView = PrivateInputWebView(ctx, noLearning = secret).also { wv ->
         // The profile assignment is part of construction itself:
         // a WebView's profile is fixed once the WebView is used,
@@ -321,6 +336,87 @@ class BrowserTab(
     @Volatile var currentUrl: String = ""
 
     /**
+     * This SECRET tab's explicit per-site choices, held in
+     * memory only (spec adblock-spec.md section 5.2: a secret
+     * tab's per-site exception is never persisted -- it dies
+     * with the tab). The value is the OFF state the user chose
+     * in THIS tab; an entry overrides the persisted exception
+     * in either direction (review SEN-6: with a plain OFF set,
+     * a host carrying a persisted exception could never be
+     * turned back ON in a secret tab, while the UI claimed it
+     * had been). Copy-on-write: the address-bar button (UI
+     * thread) replaces the map, the interception callback (a
+     * WebView thread) only reads it. Normal tabs use the
+     * persisted set in Settings instead.
+     */
+    @Volatile var sessionAdBlockChoices: Map<String, Boolean> = emptyMap()
+        private set
+
+    /** Records this secret tab's session-only per-site choice
+     * for [host] ([off] = true turns blocking off here). */
+    fun setSessionAdBlockOff(host: String, off: Boolean) {
+        sessionAdBlockChoices = sessionAdBlockChoices + (host to off)
+    }
+
+    /** Carries the session choices across a tab rebuild
+     * (renderer-death recovery, DevTools phase-2), like the
+     * desktop mode and the prompt suppressions (review
+     * SEN-8): the choices are the user's, made in this tab's
+     * session, and a rebuild the page can provoke must not
+     * silently shed them. */
+    fun adoptSessionAdBlockChoices(from: BrowserTab) {
+        sessionAdBlockChoices = from.sessionAdBlockChoices
+    }
+
+    /** Whether ad blocking is off for [host] in this tab: a
+     * secret tab's explicit session choice wins; otherwise
+     * the persisted per-site exception (the user's standing
+     * preference for the site, read from the engine's
+     * snapshot -- no preferences access on the request path). */
+    fun adBlockOffFor(host: String): Boolean {
+        sessionAdBlockChoices[host]?.let { return it }
+        return host in AdBlockEngine.snapshot().exceptions
+    }
+
+    /** The current page's host for the interception path,
+     * cached on the (currentUrl, lastCommittedUrl) pair so a
+     * page's hundreds of subresource requests do not each
+     * re-parse the URL (review PER-4). Key and value travel
+     * as ONE immutable holder behind a single volatile
+     * (review PER-21): two separate volatiles could be seen
+     * mid-update (new key, stale host), and comparing the URL
+     * strings by reference avoids building a concatenated key
+     * string per request -- WebView hands back the same
+     * String instances for a page's requests, so the
+     * reference check hits; a miss just recomputes. */
+    private class PageHostEntry(
+        val current: String?,
+        val committed: String?,
+        val host: String?,
+    )
+
+    @Volatile private var pageHostEntry: PageHostEntry? = null
+
+    fun currentPageHost(): String? {
+        // Both URLs are read ONCE into locals (review
+        // PER-30): re-reading the fields mid-computation
+        // could key a host computed from the old URL under
+        // the new one.
+        val current = currentUrl
+        val committed = lastCommittedUrl
+        val entry = pageHostEntry
+        if (entry != null && entry.current === current &&
+            entry.committed === committed
+        ) {
+            return entry.host
+        }
+        val host = PageFeaturePolicy.hostOf(current)
+            ?: PageFeaturePolicy.hostOf(committed)
+        pageHostEntry = PageHostEntry(current, committed, host)
+        return host
+    }
+
+    /**
      * The data: URL of the current start page load, as
      * constructed from its HTML (Chromium turns the
      * loadDataWithBaseURL call in [loadHome] into a data:
@@ -389,9 +485,10 @@ class BrowserTab(
      * therefore already names the target while a navigation is
      * still loading, this stays at the page the user is coming
      * FROM — which is what the download Referer and the cookie
-     * gate must judge from.
+     * gate must judge from. Volatile: WebView's interception
+     * threads read it as the page-host fallback.
      */
-    var lastCommittedUrl: String = ""
+    @Volatile var lastCommittedUrl: String = ""
 
     /**
      * The committed URL before [lastCommittedUrl] (review
@@ -883,6 +980,57 @@ class BrowserTab(
         }
 
         webView.webViewClient = object : WebViewClient() {
+            /**
+             * Ad blocking's tab path (spec adblock-spec.md
+             * section 2.1). Runs on a WebView thread; the
+             * engine's state is volatile reads only. Main-frame
+             * requests are never decided here (blocking a
+             * navigation is the popup machinery's question,
+             * not the filter lists'). Until the engine is live
+             * this returns null for everything, so a device
+             * that never enabled the feature sees no behavior
+             * change at all.
+             */
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                if (request.isForMainFrame) return null
+                if (!AdBlockEngine.isLive()) return null
+                // Fail open on any surprise (review SEN-12):
+                // the decision path must never throw into
+                // WebView's thread.
+                return try {
+                    val url = request.url?.toString() ?: return null
+                    val pageHost = currentPageHost()
+                    val userOff = pageHost != null && adBlockOffFor(pageHost)
+                    val decision = AdBlockEngine.decide(
+                        ctx,
+                        url = url,
+                        pageHost = pageHost,
+                        method = request.method ?: "GET",
+                        accept = AdBlockResponses.acceptOf(
+                            request.requestHeaders,
+                        ),
+                        userSiteOff = userOff,
+                    )
+                    val outcome = AdBlockResponses.outcomeOf(decision)
+                        ?: return null
+                    WebResourceResponse(
+                        outcome.mimeType, outcome.encoding,
+                        outcome.status, outcome.reason, outcome.headers,
+                        ByteArrayInputStream(outcome.body),
+                    )
+                } catch (t: Throwable) {
+                    DebugLog.log(
+                        "adblock",
+                        "tab interception failed open: " +
+                            t.javaClass.simpleName,
+                    )
+                    null
+                }
+            }
+
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 DebugLog.log("nav", "page started")
                 // This tab moving on ends any popup it left

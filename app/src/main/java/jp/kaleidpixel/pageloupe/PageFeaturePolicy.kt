@@ -160,7 +160,13 @@ object PageFeaturePolicy {
         } else {
             authority.substringBefore(':')
         }
-        return host.lowercase().ifEmpty { null }
+        // A trailing dot is the DNS root label: "example.com."
+        // is the same host as "example.com", and every
+        // comparison downstream (suffix walks, public-suffix
+        // lookup, per-site exceptions) must see the one
+        // canonical form, or the dotted spelling slips past
+        // all of them (ad-block review SEN-14).
+        return host.lowercase().trimEnd('.').ifEmpty { null }
     }
 
     /**

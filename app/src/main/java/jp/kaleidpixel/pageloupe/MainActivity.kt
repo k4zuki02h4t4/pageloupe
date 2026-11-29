@@ -47,6 +47,18 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private lateinit var tabCountText: TextView
     private lateinit var devToolsBtn: ImageButton
     private lateinit var reloadBtn: ImageButton
+    private lateinit var adBlockBtn: ImageButton
+    private lateinit var adBlockSection: LinearLayout
+
+    /** The ad-block consent / first-run dialog while it is up
+     * (also part of the user-modal predicate, so a page prompt
+     * cannot stack on it). */
+    private var adBlockInitDialog: AlertDialog? = null
+
+    /** The settings page's add-a-list form, built once and
+     * re-attached on section rebuilds so typed input survives
+     * them (review SEN-17). */
+    private var adBlockAddFormView: View? = null
     private lateinit var switcher: FrameLayout
     private lateinit var switcherGrid: GridLayout
     private lateinit var switcherTitle: TextView
@@ -423,6 +435,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // and a stale ON must not linger on disk. Idempotent,
         // and like the wipe below it runs on every onCreate.
         Settings.clearLegacyRemoteDebugKey(this)
+        // Ad blocking's app-start work (spec adblock-spec.md
+        // section 3.2): registers the Service Worker client,
+        // reconciles the update job with the saved state and,
+        // when the state table says lists should be live,
+        // loads the compiled set in the background. A device
+        // that never consented does no list work at all.
+        AdBlockEngine.onAppStart(this)
         // A killed process can leave a secret profile behind, and
         // secret data must not survive into a new process. This
         // runs on every onCreate, including activity recreation.
@@ -959,6 +978,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             if (t.isLoading) t.webView.stopLoading() else { t.noteUserNavigation(); t.webView.reload() }
         }
         pill.addView(reloadBtn)
+        // The per-site ad-block toggle (spec section 5.2):
+        // right of reload, inside the pill. It exists only
+        // once the user has consented (owner decision
+        // 2026-11-29); refreshAdBlockButton owns its state.
+        adBlockBtn = Ui.iconButton(this, R.drawable.ic_shield, "広告ブロック", 36)
+        adBlockBtn.setOnClickListener { onAdBlockSiteButtonTap() }
+        pill.addView(adBlockBtn)
         toolbar.addView(pill)
 
         // Tab button with count
@@ -1884,7 +1910,17 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 // every stored title (run-3 hardening), so bidi
                 // or format characters in it cannot reorder
                 // the panel's own display.
-                realTargetInfo.text = PageFeaturePolicy.titleText(c.title) ?: c.url
+                // Ad blocking is NOT suspended while DevTools
+                // is connected (spec section 5.4); the panel
+                // says so instead, so blocked requests in the
+                // Network panel are not a mystery.
+                val targetLabel = PageFeaturePolicy.titleText(c.title) ?: c.url
+                realTargetInfo.text =
+                    if (AdBlockEngine.isLive()) {
+                        "$targetLabel ・ 広告ブロック有効"
+                    } else {
+                        targetLabel
+                    }
                 showRealStatus("読み込み中…", loading = true)
                 ensureRealWebView().loadUrl(fe)
             }
@@ -2138,6 +2174,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // rebuild must not silently revert the tab to mobile.
         // Set before the load block runs.
         t.adoptDesktopMode(old.desktopMode)
+        // A secret tab's per-site ad-block choices are the
+        // user's session choices; they survive the rebuild
+        // with the rest (review SEN-8).
+        t.adoptSessionAdBlockChoices(old)
         t.webView.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         )
@@ -2762,6 +2802,12 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         ) {
             hideMenu(); t.setDesktopMode(!t.desktopMode); saveTabSession()
         }
+        MenuSpec.CheckboxId.AD_BLOCK -> menuRow(
+            menuIcon(item.icon), item.label, checked = Settings.adBlockOn(this)
+        ) {
+            hideMenu()
+            onAdBlockGlobalToggle()
+        }
         MenuSpec.CheckboxId.REMOTE_DEBUG -> menuRow(
             menuIcon(item.icon), item.label, checked = Settings.remoteDebug()
         ) {
@@ -3131,6 +3177,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         MenuSpec.Icon.BOOKMARK_PLUS -> R.drawable.ic_bookmark_plus
         MenuSpec.Icon.BOOKMARK_MINUS -> R.drawable.ic_bookmark_minus
         MenuSpec.Icon.MESSAGE_SQUARE_OFF -> R.drawable.ic_message_square_off
+        MenuSpec.Icon.SHIELD -> R.drawable.ic_shield
     }
 
     private fun hideMenu() {
@@ -5605,6 +5652,21 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         }
         column.addView(row)
 
+        // The ad-block section (spec section 5.1) is taller
+        // than the screen once the list states and exceptions
+        // are in, so it lives in its own scroll area under the
+        // fixed rows. Its contents are rebuilt on every show
+        // (refreshAdBlockSection) from the stored state.
+        val adScroll = android.widget.ScrollView(this)
+        adScroll.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        )
+        val adSection = LinearLayout(this)
+        adSection.orientation = LinearLayout.VERTICAL
+        adBlockSection = adSection
+        adScroll.addView(adSection)
+        column.addView(adScroll)
+
         root.addView(
             settingsPage,
             FrameLayout.LayoutParams(
@@ -6109,6 +6171,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (currentFocus != null) moveFocusToSink()
         hideKeyboard()
         syncDebugLogRow()
+        refreshAdBlockSection()
         settingsPage.visibility = View.VISIBLE
     }
 
@@ -6123,6 +6186,798 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         val on = Settings.debugLog(this)
         debugLogCheck.isChecked = on
         Ui.applyCheckboxSemantics(debugLogRow, on)
+    }
+
+    // ---------- Ad blocking (spec adblock-spec.md section 5) ----------
+
+    /** The global switch, shared by the menu item and the
+     * settings row. OFF is immediate. ON goes through the
+     * consent dialog the first time; once consent exists it
+     * just flips, and the lists already on the device are
+     * used as they are (spec section 3.2). */
+    private fun onAdBlockGlobalToggle() {
+        if (Settings.adBlockOn(this)) {
+            Settings.setAdBlockOn(this, false)
+            AdBlockEngine.onSettingsChanged(this)
+            refreshAdBlockButton()
+            refreshAdBlockSection()
+            return
+        }
+        if (Settings.adBlockConsentGiven(this)) {
+            Settings.setAdBlockOn(this, true)
+            AdBlockEngine.onSettingsChanged(this)
+            refreshAdBlockButton()
+            refreshAdBlockSection()
+            if (!AdBlockEngine.hasCompiledSet(this)) {
+                // Consent exists but no usable set was ever
+                // built -- the first initialization failed and
+                // its dialog was closed (review SEN-23).
+                // Turning ON must not leave an ON-but-empty
+                // state behind (spec section 5.1): run the
+                // initialization again, without asking for
+                // the consent twice.
+                showAdBlockConsentDialog(skipConsent = true)
+            }
+            return
+        }
+        showAdBlockConsentDialog()
+    }
+
+    /**
+     * The first-ON flow (spec section 5.1): one dialog that
+     * first asks for consent -- naming every distributor the
+     * device will connect to -- and then, in place, becomes
+     * the initialization progress display. The progress state
+     * lives in the engine's InitProgress; this dialog only
+     * paints it. Closing the dialog mid-run leaves the work
+     * running and the switch ON (completion is silent); only
+     * closing from the FAILED state cancels the ON.
+     */
+    private fun showAdBlockConsentDialog(skipConsent: Boolean = false) {
+        if (adBlockInitDialog != null) return
+        val resolved = AdBlockEngine.enabledLists(this)
+        val distributors = resolved.map { it.distributor }
+            .filter { it.isNotEmpty() }.distinct()
+
+        val container = LinearLayout(this)
+        container.orientation = LinearLayout.VERTICAL
+        container.setPadding(
+            Ui.dp(this, 24), Ui.dp(this, 8), Ui.dp(this, 24), 0,
+        )
+        val message = Ui.textRow(
+            this,
+            "広告ブロックを有効にすると、フィルタリストを次の配布元から取得します。" +
+                "取得の際、あなたの IP アドレスと取得時刻、前回の取得を示す情報（ETag）が配布元に伝わります。\n\n" +
+                distributors.joinToString("\n") { "・ $it" } +
+                "\n\nリストは1日1回、自動で更新されます（止めることもできます）。",
+            14f,
+        )
+        container.addView(message)
+        val status = Ui.textRow(this, "", 13f, Colors.ON_SURFACE_VARIANT)
+        status.setPadding(0, Ui.dp(this, 16), 0, 0)
+        status.visibility = View.GONE
+        container.addView(status)
+        val bar = android.widget.ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal,
+        )
+        bar.max = 100
+        bar.setPadding(0, Ui.dp(this, 8), 0, 0)
+        bar.visibility = View.GONE
+        container.addView(bar)
+
+        var failedState = false
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("広告ブロック")
+            .setView(container)
+            .setPositiveButton("同意する", null)
+            .setNegativeButton("キャンセル", null)
+            .create()
+        adBlockInitDialog = dialog
+
+        fun paintProgress(progress: AdBlockEngine.InitProgress) {
+            status.text = progress.message
+            if (progress.fraction < 0f) {
+                bar.isIndeterminate = true
+            } else {
+                bar.isIndeterminate = false
+                bar.progress = (progress.fraction * 100).toInt()
+            }
+            if (!progress.done && dialog.isShowing) {
+                status.postDelayed({ paintProgress(progress) }, 200)
+            }
+        }
+
+        fun startInit() {
+            failedState = false
+            // Commit the seed selection the consent covers,
+            // record the consent per distributor, flip ON and
+            // register the job for the new state. The
+            // first-consent flag is its own fact (review
+            // SEN-5): per-distributor consent recorded from
+            // the settings page never sets it.
+            if (Settings.adBlockEnabledLists(this) == null) {
+                Settings.setAdBlockEnabledLists(
+                    this, resolved.map { it.id }.toSet(),
+                )
+            }
+            Settings.addAdBlockConsentedHosts(this, distributors)
+            Settings.setAdBlockConsentGiven(this, true)
+            Settings.setAdBlockOn(this, true)
+            AdBlockEngine.onSettingsChanged(this)
+            // Secret tabs created before this consent had
+            // their Service Worker registration skipped
+            // (it is consent-gated); fill it in now.
+            for (t in tabs) t.refreshSecretProfileRegistration()
+            // Progress mode, in the same dialog.
+            message.text = "広告ブロック機能の初期化中..."
+            status.visibility = View.VISIBLE
+            bar.visibility = View.VISIBLE
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).visibility = View.GONE
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).text = "閉じる"
+            val progress = AdBlockEngine.InitProgress()
+            paintProgress(progress)
+            AdBlockEngine.updateAsync(
+                this, AdBlockEngine.Trigger.FIRST_RUN, progress,
+            ) { report ->
+                runOnUiThread {
+                    refreshAdBlockButton()
+                    refreshAdBlockSection()
+                    if (report.swapped) {
+                        // A set was built and swapped in. A
+                        // partial failure (some lists fetched,
+                        // some not) is still a working feature:
+                        // say so, and let the job heal the rest
+                        // (review SEN-17 -- previously one
+                        // failed list failed the whole run and
+                        // closing the dialog cancelled the ON).
+                        if (dialog.isShowing) {
+                            dialog.dismiss()
+                            android.widget.Toast.makeText(
+                                this,
+                                if (report.anyFailure) {
+                                    "広告ブロックを有効にしました（一部のリストは取得できませんでした）"
+                                } else {
+                                    "広告ブロックを有効にしました"
+                                },
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        // Dialog already closed: completion is
+                        // silent (spec section 5.1).
+                    } else if (dialog.isShowing) {
+                        failedState = true
+                        status.text =
+                            "リストを取得できませんでした。通信状態を確認して、再試行してください"
+                        bar.visibility = View.GONE
+                        val retry =
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                        retry.visibility = View.VISIBLE
+                        retry.text = "再試行"
+                        retry.setOnClickListener { startInit() }
+                    }
+                    // Failure after the user closed the dialog:
+                    // the switch stays ON and the daily job /
+                    // a manual update can still heal it; the
+                    // settings page shows the failed state.
+                }
+            }
+        }
+
+        dialog.setOnShowListener {
+            if (skipConsent) {
+                // Consent is already on record; go straight
+                // to the initialization (review SEN-23).
+                startInit()
+            } else {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                    .setOnClickListener { startInit() }
+            }
+        }
+        dialog.setOnDismissListener {
+            if (adBlockInitDialog === dialog) adBlockInitDialog = null
+            if (failedState) {
+                // Closing from the failed state cancels the ON
+                // (spec section 5.1).
+                Settings.setAdBlockOn(this, false)
+                AdBlockEngine.onSettingsChanged(this)
+                refreshAdBlockButton()
+                refreshAdBlockSection()
+            }
+        }
+        dialog.show()
+    }
+
+    /**
+     * Consent for ONE distributor, with the same disclosure
+     * as the first-enable dialog (spec sections 3.2 / 3.3:
+     * enabling or adding a list whose distributor has not
+     * been consented to goes through the disclosure, in the
+     * operation itself). Every path that records a consented
+     * host outside the first-enable flow comes through here
+     * (review SEN-5 / SEC-6).
+     */
+    private fun showDistributorConsentDialog(
+        distributor: String,
+        onConsent: () -> Unit,
+    ) {
+        AlertDialog.Builder(this)
+            .setTitle("リストの取得への同意")
+            .setMessage(
+                "このリストを取得すると、あなたの IP アドレスと取得時刻、" +
+                    "前回の取得を示す情報（ETag）が配布元に伝わります。\n\n" +
+                    "配布元: $distributor",
+            )
+            .setPositiveButton("同意する") { _, _ -> onConsent() }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    /** The address-bar per-site button's state (spec section
+     * 5.2): it exists only after consent (owner decision
+     * 2026-11-29), shows shield-off while the current site is
+     * excepted, and is dimmed to inert on the start page and
+     * while the global switch is OFF. */
+    private fun refreshAdBlockButton() {
+        if (!::adBlockBtn.isInitialized) return
+        val consented = Settings.adBlockConsentGiven(this)
+        adBlockBtn.visibility = if (consented) View.VISIBLE else View.GONE
+        if (!consented) return
+        val t = activeTab
+        val pageHost = t?.let {
+            if (BrowserTab.isHomeUrl(it.currentUrl)) null
+            else PageFeaturePolicy.hostOf(it.currentUrl)
+        }
+        val off = t != null && pageHost != null && t.adBlockOffFor(pageHost)
+        val armed = Settings.adBlockOn(this) && pageHost != null
+        adBlockBtn.setImageResource(
+            if (off) R.drawable.ic_shield_off else R.drawable.ic_shield,
+        )
+        adBlockBtn.setColorFilter(if (armed) Colors.ICON else Colors.OUTLINE)
+        adBlockBtn.isEnabled = armed
+        adBlockBtn.contentDescription = when {
+            off -> "このサイトでは広告ブロックはオフです"
+            armed -> "広告ブロックはオンです"
+            else -> "広告ブロック"
+        }
+    }
+
+    /** The per-site toggle itself: ON/OFF only, for the
+     * current page's host, followed by a reload (spec section
+     * 5.2). A secret tab's exception lives on the tab and is
+     * never persisted. The reload goes through the same
+     * user-navigation entry as the reload button (review
+     * SEN-7), so prompt suppressions and the renderer-death
+     * count reset the same way. */
+    private fun onAdBlockSiteButtonTap() {
+        val t = activeTab ?: return
+        if (!Settings.adBlockOn(this)) return
+        val pageHost = PageFeaturePolicy.hostOf(t.currentUrl) ?: return
+        val off = !t.adBlockOffFor(pageHost)
+        if (t.secret) {
+            t.setSessionAdBlockOff(pageHost, off)
+        } else {
+            Settings.setAdBlockException(this, pageHost, off)
+            AdBlockEngine.onSettingsChanged(this)
+        }
+        android.widget.Toast.makeText(
+            this,
+            if (off) {
+                "$pageHost では広告ブロックをオフにしました"
+            } else {
+                "$pageHost では広告ブロックをオンにしました"
+            },
+            android.widget.Toast.LENGTH_SHORT,
+        ).show()
+        refreshAdBlockButton()
+        t.noteUserNavigation()
+        t.webView.reload()
+    }
+
+    // -- The settings page's ad-block section ----------------
+
+    private fun adBlockSectionTitle(text: String): TextView {
+        val v = Ui.textRow(this, text, 14f, Colors.ON_SURFACE_VARIANT)
+        v.setTypeface(null, Typeface.BOLD)
+        v.setPadding(Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 4))
+        return v
+    }
+
+    /** The debug-log row's shape without the icon: label +
+     * description and a mirror checkbox the row toggles. */
+    private fun adBlockCheckRow(
+        title: String,
+        desc: String,
+        checked: Boolean,
+        onTap: () -> Unit,
+    ): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12))
+        val texts = LinearLayout(this)
+        texts.orientation = LinearLayout.VERTICAL
+        texts.layoutParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        texts.addView(Ui.textRow(this, title, 15f))
+        if (desc.isNotEmpty()) {
+            texts.addView(Ui.textRow(this, desc, 13f, Colors.ON_SURFACE_VARIANT))
+        }
+        row.addView(texts)
+        val check = android.widget.CheckBox(this)
+        check.buttonTintList =
+            android.content.res.ColorStateList.valueOf(Colors.PRIMARY)
+        check.isClickable = false
+        check.isChecked = checked
+        check.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        row.addView(check)
+        Ui.applyCheckboxSemantics(row, checked)
+        row.setOnClickListener { onTap() }
+        return row
+    }
+
+    private fun adBlockStatusText(
+        meta: AdBlockStore.ListMeta?,
+        distributorConsented: Boolean,
+        inForce: Boolean = false,
+    ): String {
+        if (!distributorConsented) return "同意待ち"
+        if (meta == null) return "未取得"
+        return when (meta.status) {
+            AdBlockStore.ListStatus.OK -> {
+                val date = if (meta.lastSuccessEpochMs > 0) {
+                    " ・ " + java.text.SimpleDateFormat(
+                        "yyyy-MM-dd", java.util.Locale.JAPAN,
+                    ).format(java.util.Date(meta.lastSuccessEpochMs))
+                } else {
+                    ""
+                }
+                "有効 ${meta.takenRules} 件$date"
+            }
+            AdBlockStore.ListStatus.FAILED ->
+                // "In use" only when the stored version is
+                // actually in the compiled set (review
+                // SEN-32): a rejected stored version is not
+                // protecting anything.
+                if (meta.takenRules > 0 && inForce) {
+                    "取得に失敗しました（前回の ${meta.takenRules} 件を使用中）"
+                } else {
+                    "取得に失敗しました"
+                }
+            AdBlockStore.ListStatus.REJECTED_SENTINEL -> "検証で不採用になりました"
+            AdBlockStore.ListStatus.REJECTED_CAP -> "件数の上限のため不採用になりました"
+            AdBlockStore.ListStatus.REJECTED_STALE -> "件数が急に変わったため見送りました"
+            // A consented distributor showing a stale
+            // PENDING_CONSENT record (consent given while the
+            // feature was OFF runs no update) reads as not
+            // fetched yet, not as awaiting consent (SEN-32).
+            AdBlockStore.ListStatus.PENDING_CONSENT -> "未取得"
+            AdBlockStore.ListStatus.NEVER_FETCHED -> "未取得"
+        }
+    }
+
+    /** One catalog list's row: enable checkbox, name, and the
+     * distributor / license / state line; an unconsented
+     * distributor gets its consent button on the row (spec
+     * section 3.2's "同意待ち" display). */
+    private fun adBlockListRow(
+        entry: AdBlockCatalog.Entry,
+        enabledIds: Set<String>,
+        meta: AdBlockStore.ListMeta?,
+        consentedHosts: Set<String>,
+        inForce: Boolean = false,
+    ): View {
+        val consentedDistributor = entry.distributor in consentedHosts
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10))
+        val texts = LinearLayout(this)
+        texts.orientation = LinearLayout.VERTICAL
+        texts.layoutParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        texts.addView(Ui.textRow(this, entry.name, 15f))
+        texts.addView(
+            Ui.textRow(
+                this,
+                "${entry.distributor} ・ ${entry.license} ・ " +
+                    adBlockStatusText(meta, consentedDistributor, inForce),
+                12f, Colors.ON_SURFACE_VARIANT,
+            ),
+        )
+        row.addView(texts)
+        if (!consentedDistributor) {
+            val consentBtn = Ui.textRow(this, "同意する", 14f, Colors.PRIMARY)
+            consentBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8))
+            consentBtn.setOnClickListener {
+                // The disclosure comes first (spec section
+                // 3.2); consent is recorded only on agreement.
+                showDistributorConsentDialog(entry.distributor) {
+                    Settings.addAdBlockConsentedHosts(
+                        this, setOf(entry.distributor),
+                    )
+                    refreshAdBlockSection()
+                    updateForAdBlockList(entry.id)
+                }
+            }
+            row.addView(consentBtn)
+        }
+        val check = android.widget.CheckBox(this)
+        check.buttonTintList =
+            android.content.res.ColorStateList.valueOf(Colors.PRIMARY)
+        check.isClickable = false
+        check.isChecked = entry.id in enabledIds
+        check.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        row.addView(check)
+        Ui.applyCheckboxSemantics(row, entry.id in enabledIds)
+        row.setOnClickListener {
+            val enabling = entry.id !in enabledIds
+            if (enabling && !consentedDistributor) {
+                // Enabling a list whose distributor has not
+                // been consented to goes through the
+                // disclosure in the operation itself (spec
+                // sections 3.2 / 5; review SEN-24).
+                showDistributorConsentDialog(entry.distributor) {
+                    Settings.addAdBlockConsentedHosts(
+                        this, setOf(entry.distributor),
+                    )
+                    setAdBlockListEnabled(entry.id, true)
+                }
+                return@setOnClickListener
+            }
+            setAdBlockListEnabled(entry.id, enabling)
+        }
+        return row
+    }
+
+    /** Enables or disables one catalog list and rebuilds
+     * the merged set. The rebuild reuses stored texts
+     * (RECOMPILE); a list with no stored text needs a real
+     * fetch (MANUAL), because a recompile never fetches
+     * (review PER-20). */
+    private fun setAdBlockListEnabled(id: String, enabled: Boolean) {
+        val ids = (Settings.adBlockEnabledLists(this)
+            ?: AdBlockEngine.enabledLists(this).map { it.id }.toSet())
+            .toMutableSet()
+        if (enabled) ids.add(id) else ids.remove(id)
+        Settings.setAdBlockEnabledLists(this, ids)
+        refreshAdBlockSection()
+        if (Settings.adBlockOn(this)) {
+            if (enabled) {
+                updateForAdBlockList(id)
+            } else {
+                AdBlockEngine.updateAsync(
+                    this, AdBlockEngine.Trigger.RECOMPILE, null,
+                ) { runOnUiThread { refreshAdBlockSection() } }
+            }
+        }
+    }
+
+    /** Brings one list live (review PER-33): a stored text
+     * recompiles; a missing one is fetched ALONE -- a full
+     * MANUAL run would re-ask every distributor and leak the
+     * access pattern again for one toggle. */
+    private fun updateForAdBlockList(listId: String) {
+        if (!Settings.adBlockOn(this)) return
+        if (AdBlockEngine.hasStoredRaw(this, listId)) {
+            AdBlockEngine.updateAsync(
+                this, AdBlockEngine.Trigger.RECOMPILE, null,
+            ) { runOnUiThread { refreshAdBlockSection() } }
+        } else {
+            AdBlockEngine.updateAsync(
+                this, AdBlockEngine.Trigger.MANUAL, null,
+                onlyListIds = setOf(listId),
+            ) { runOnUiThread { refreshAdBlockSection() } }
+        }
+    }
+
+    /** Rebuilds the settings page's ad-block section from the
+     * stored state: the two switches, the manual update, the
+     * list catalog with states, the user-list form and the
+     * per-site exceptions. */
+    private fun refreshAdBlockSection() {
+        if (!::adBlockSection.isInitialized) return
+        val section = adBlockSection
+        section.removeAllViews()
+
+        section.addView(adBlockSectionTitle("広告ブロック"))
+        section.addView(
+            adBlockCheckRow(
+                "広告ブロック",
+                "フィルタリストに一致するリクエストを遮断します",
+                checked = Settings.adBlockOn(this),
+            ) { onAdBlockGlobalToggle() },
+        )
+        // Before the first consent, the section offers nothing
+        // else (review SEC-6): every control below either
+        // records consent or starts list traffic, and both
+        // belong behind the section 5.1 disclosure, which the
+        // global switch above opens.
+        if (!Settings.adBlockConsentGiven(this)) {
+            val hint = Ui.textRow(
+                this,
+                "有効にすると、フィルタリストの管理がここに表示されます",
+                13f, Colors.ON_SURFACE_VARIANT,
+            )
+            hint.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 16))
+            section.addView(hint)
+            return
+        }
+        section.addView(
+            adBlockCheckRow(
+                "リストを自動更新",
+                "1日1回、非従量制ネットワーク（Wi-Fiなど）のときに更新します",
+                checked = Settings.adBlockAutoUpdate(this),
+            ) {
+                Settings.setAdBlockAutoUpdate(
+                    this, !Settings.adBlockAutoUpdate(this),
+                )
+                AdBlockEngine.onSettingsChanged(this)
+                refreshAdBlockSection()
+            },
+        )
+        val updateRow = LinearLayout(this)
+        updateRow.orientation = LinearLayout.HORIZONTAL
+        updateRow.gravity = Gravity.CENTER_VERTICAL
+        updateRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12))
+        val updateTexts = LinearLayout(this)
+        updateTexts.orientation = LinearLayout.VERTICAL
+        updateTexts.layoutParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        updateTexts.addView(
+            Ui.textRow(this, "今すぐ更新", 15f, Colors.PRIMARY),
+        )
+        updateTexts.addView(
+            Ui.textRow(
+                this, "リストを取得して反映します",
+                13f, Colors.ON_SURFACE_VARIANT,
+            ),
+        )
+        updateRow.addView(updateTexts)
+        updateRow.setOnClickListener {
+            AdBlockEngine.updateAsync(
+                this, AdBlockEngine.Trigger.MANUAL, null,
+            ) { report ->
+                runOnUiThread {
+                    android.widget.Toast.makeText(
+                        this,
+                        when {
+                            report.swapped -> "リストを更新しました"
+                            !report.anyFailure -> "リストは最新です"
+                            else -> "更新できませんでした"
+                        },
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                    refreshAdBlockSection()
+                }
+            }
+        }
+        section.addView(updateRow)
+
+        section.addView(adBlockSectionTitle("フィルタリスト"))
+        val enabledIds = Settings.adBlockEnabledLists(this)
+            ?: AdBlockEngine.enabledLists(this).map { it.id }.toSet()
+        val meta = AdBlockStore.readMeta(this)
+        if (meta.droppedByCap + meta.removedByBadfilter +
+            meta.droppedTooBroad > 0
+        ) {
+            // What the last build left out, and why (spec
+            // section 3.4: drops are recorded; review SEN-21).
+            val drops = Ui.textRow(
+                this,
+                "前回の構築で対象外にしたルール: " +
+                    "広すぎる ${meta.droppedTooBroad} 件 / " +
+                    "上限 ${meta.droppedByCap} 件 / " +
+                    "\$badfilter ${meta.removedByBadfilter} 件",
+                12f, Colors.ON_SURFACE_VARIANT,
+            )
+            drops.setPadding(
+                Ui.dp(this, 16), Ui.dp(this, 4),
+                Ui.dp(this, 16), Ui.dp(this, 8),
+            )
+            section.addView(drops)
+        }
+        val consentedHosts = Settings.adBlockConsentedHosts(this)
+        val catalog = AdBlockCatalog.DEFAULTS + AdBlockCatalog.REGIONS +
+            AdBlockCatalog.EXTRAS
+        for (entry in catalog) {
+            section.addView(
+                adBlockListRow(
+                    entry, enabledIds, meta.lists[entry.id], consentedHosts,
+                    inForce = entry.id in meta.compiledAcceptedIds,
+                ),
+            )
+        }
+        for (user in Settings.adBlockUserLists(this)) {
+            section.addView(
+                adBlockUserListRow(
+                    user, enabledIds, meta.lists[user.id],
+                    inForce = user.id in meta.compiledAcceptedIds,
+                ),
+            )
+        }
+        if (Settings.adBlockUserLists(this).size < Settings.MAX_USER_LISTS) {
+            // The form view is built once and re-attached, so
+            // a section rebuild (an update completing, a
+            // toggle) does not erase a half-typed URL (review
+            // SEN-17).
+            val form = adBlockAddFormView
+                ?: adBlockAddListForm().also { adBlockAddFormView = it }
+            section.addView(form)
+        }
+
+        section.addView(adBlockSectionTitle("広告ブロックをオフにしているサイト"))
+        val exceptions = Settings.adBlockExceptions(this).sorted()
+        if (exceptions.isEmpty()) {
+            val hint = Ui.textRow(
+                this, "（なし）アドレスバーの盾ボタンで切り替えます",
+                13f, Colors.ON_SURFACE_VARIANT,
+            )
+            hint.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 16))
+            section.addView(hint)
+        } else {
+            for (host in exceptions) {
+                val row = LinearLayout(this)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.gravity = Gravity.CENTER_VERTICAL
+                row.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10))
+                val label = Ui.textRow(this, host, 15f)
+                label.layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                )
+                row.addView(label)
+                val del = Ui.textRow(this, "削除", 14f, Colors.PRIMARY)
+                del.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8))
+                del.setOnClickListener {
+                    Settings.setAdBlockException(this, host, false)
+                    AdBlockEngine.onSettingsChanged(this)
+                    refreshAdBlockSection()
+                    refreshAdBlockButton()
+                }
+                row.addView(del)
+                section.addView(row)
+            }
+        }
+    }
+
+    /** A user-added list's row, with its delete button.
+     * Deleting also drops it from the enabled set and rebuilds
+     * the merged set when blocking is on. */
+    private fun adBlockUserListRow(
+        user: Settings.UserList,
+        enabledIds: Set<String>,
+        meta: AdBlockStore.ListMeta?,
+        inForce: Boolean = false,
+    ): View {
+        val host = PageFeaturePolicy.hostOf(user.url) ?: ""
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10))
+        val texts = LinearLayout(this)
+        texts.orientation = LinearLayout.VERTICAL
+        texts.layoutParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        texts.addView(Ui.textRow(this, user.name, 15f))
+        texts.addView(
+            Ui.textRow(
+                this,
+                "$host ・ " + adBlockStatusText(meta, true, inForce),
+                12f, Colors.ON_SURFACE_VARIANT,
+            ),
+        )
+        row.addView(texts)
+        val del = Ui.textRow(this, "削除", 14f, Colors.PRIMARY)
+        del.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8))
+        del.setOnClickListener {
+            Settings.removeAdBlockUserList(this, user.id)
+            AdBlockStore.deleteListData(this, user.id)
+            val ids = Settings.adBlockEnabledLists(this)
+            if (ids != null && user.id in ids) {
+                Settings.setAdBlockEnabledLists(this, ids - user.id)
+            }
+            refreshAdBlockSection()
+            if (Settings.adBlockOn(this)) {
+                AdBlockEngine.updateAsync(
+                    this, AdBlockEngine.Trigger.RECOMPILE, null,
+                ) { runOnUiThread { refreshAdBlockSection() } }
+            }
+        }
+        row.addView(del)
+        val check = android.widget.CheckBox(this)
+        check.buttonTintList =
+            android.content.res.ColorStateList.valueOf(Colors.PRIMARY)
+        check.isClickable = false
+        check.isChecked = user.id in enabledIds
+        check.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        row.addView(check)
+        Ui.applyCheckboxSemantics(row, user.id in enabledIds)
+        row.setOnClickListener {
+            val newIds = enabledIds.toMutableSet()
+            if (!newIds.add(user.id)) newIds.remove(user.id)
+            Settings.setAdBlockEnabledLists(this, newIds)
+            refreshAdBlockSection()
+            if (Settings.adBlockOn(this)) {
+                AdBlockEngine.updateAsync(
+                    this, AdBlockEngine.Trigger.RECOMPILE, null,
+                ) { runOnUiThread { refreshAdBlockSection() } }
+            }
+        }
+        return row
+    }
+
+    /** The add-your-own-list form (spec section 3.3: https
+     * only, at most five). Adding goes through the section
+     * 5.1 disclosure for that distributor first (review
+     * SEN-5: the addition used to record consent with no
+     * disclosure at all). */
+    private fun adBlockAddListForm(): View {
+        val form = LinearLayout(this)
+        form.orientation = LinearLayout.VERTICAL
+        form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8))
+        form.addView(Ui.textRow(this, "リストを追加（URL）", 14f, Colors.ON_SURFACE_VARIANT))
+        val nameInput = EditText(this)
+        nameInput.setSingleLine(true)
+        nameInput.hint = "名前（省略可）"
+        nameInput.textSize = 14f
+        nameInput.setTextColor(Colors.ON_SURFACE)
+        Ui.applyPrivateInput(
+            nameInput,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_NORMAL,
+            EditorInfo.IME_ACTION_NEXT,
+        )
+        form.addView(nameInput)
+        val urlInput = EditText(this)
+        urlInput.setSingleLine(true)
+        urlInput.hint = "https://..."
+        urlInput.textSize = 14f
+        urlInput.setTextColor(Colors.ON_SURFACE)
+        Ui.applyPrivateInput(
+            urlInput,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            EditorInfo.IME_ACTION_DONE,
+        )
+        form.addView(urlInput)
+        val addBtn = Ui.textRow(this, "追加", 15f, Colors.PRIMARY)
+        addBtn.gravity = Gravity.CENTER
+        addBtn.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10))
+        addBtn.setOnClickListener {
+            val name = nameInput.text.toString().trim()
+            val url = urlInput.text.toString().trim()
+            val host = PageFeaturePolicy.hostOf(url)
+            if (!url.startsWith("https://") || host == null) {
+                android.widget.Toast.makeText(
+                    this, "追加できませんでした（https の URL で、5件までです）",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                return@setOnClickListener
+            }
+            showDistributorConsentDialog(host) {
+                val added = Settings.addAdBlockUserList(this, name, url)
+                if (added == null) {
+                    android.widget.Toast.makeText(
+                        this, "追加できませんでした（https の URL で、5件までです）",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                    return@showDistributorConsentDialog
+                }
+                Settings.addAdBlockConsentedHosts(this, setOf(host))
+                val ids = Settings.adBlockEnabledLists(this)
+                    ?: AdBlockEngine.enabledLists(this).map { e -> e.id }.toSet()
+                Settings.setAdBlockEnabledLists(this, ids + added.id)
+                nameInput.text.clear()
+                urlInput.text.clear()
+                refreshAdBlockSection()
+                // A just-added list has no stored text: it
+                // needs a fetch of itself alone (PER-33).
+                updateForAdBlockList(added.id)
+            }
+        }
+        form.addView(addBtn)
+        return form
     }
 
     private fun periodLabel(p: HistoryPeriod): String = when (p) {
@@ -6441,6 +7296,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         }.onFailure {
             ok = false
             DebugLog.log("clear", "client cert clear failed: $it")
+        }
+        // The ad-block per-site exceptions are site settings
+        // too (spec section 5.2): this category takes them.
+        runCatching {
+            Settings.clearAdBlockExceptions(this)
+            AdBlockEngine.onSettingsChanged(this)
+        }.onFailure {
+            ok = false
+            DebugLog.log("clear", "ad-block exceptions clear failed: $it")
         }
         return ok
     }
@@ -7267,6 +8131,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             Ui.setButtonActive(devToolsBtn, false)
             if (home) devToolsBtn.setColorFilter(Colors.OUTLINE)
         }
+        refreshAdBlockButton()
     }
 
     /**
@@ -7782,7 +8647,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      */
     private fun isUserModalPending(): Boolean =
         otherModalPending() ||
-            translateConsentDialog != null || translateProgressDialog != null
+            translateConsentDialog != null || translateProgressDialog != null ||
+            adBlockInitDialog != null
 
     /**
      * The non-translation modals. The translation progress
@@ -7812,6 +8678,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (pendingPermission.isPending()) kinds.add("permission")
         if (pendingJsDialog.isPending()) kinds.add("jsdialog")
         if (translateConsentDialog != null || translateProgressDialog != null) kinds.add("translate")
+        if (adBlockInitDialog != null) kinds.add("adblock")
         return kinds.joinToString("+")
     }
 
@@ -9418,6 +10285,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // Translation runs likewise: close the ML Kit clients
         // and bring their dialogs down before the WebViews go.
         dismissTranslateDialogs()
+        // The ad-block init dialog likewise (review SEN-17):
+        // its progress painter reposts against the dialog and
+        // the completion callback touches this activity, so
+        // neither may outlive it. The initialization itself
+        // continues in the engine; only the display ends.
+        adBlockInitDialog?.let { if (it.isShowing) it.dismiss() }
+        adBlockInitDialog = null
         pageTranslators.values.forEach { it.destroy() }
         pageTranslators.clear()
         translateRunOwner = null

@@ -247,6 +247,18 @@ fun main() {
         PageFeaturePolicy.hostOf("https://example.com") == "example.com"
     )
     check(
+        // The trailing-dot normalization lives here, shared
+        // by every consumer (review SEN-14 / SEN-24): a
+        // dotted FQDN is the same host, for the ad-block
+        // domain stage, the PSL, and the exception sets.
+        "hostOf drops a trailing dot",
+        PageFeaturePolicy.hostOf("https://example.com./x") == "example.com"
+    )
+    check(
+        "hostOf drops a trailing dot with a port",
+        PageFeaturePolicy.hostOf("https://example.com.:8443/x") == "example.com"
+    )
+    check(
         "hostOf of about:blank is null",
         PageFeaturePolicy.hostOf("about:blank") == null
     )

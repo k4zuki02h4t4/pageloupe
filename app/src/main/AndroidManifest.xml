@@ -34,6 +34,12 @@
          device). It is a normal (auto-granted)
          permission. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- For the ad-block list update job's setPersisted(true):
+         the registration survives a reboot only with this
+         permission. It grants nothing else (no receiver is
+         declared for BOOT_COMPLETED; the job system itself
+         re-delivers persisted jobs). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Package visibility for ONE resolution (SEN-357): the
          file picker pins itself to the system's own
@@ -101,6 +107,14 @@
         <provider
             android:name="com.google.mlkit.common.internal.MlKitInitProvider"
             tools:node="remove" />
+
+        <!-- The ad-block list update job (adblock-spec.md
+             section 4.1). BIND_JOB_SERVICE restricts binding
+             to the system; the service is never exported. -->
+        <service
+            android:name=".AdBlockJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <activity
             android:name=".MainActivity"
