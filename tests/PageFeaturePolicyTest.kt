@@ -924,6 +924,137 @@ fun main() {
         PageFeaturePolicy.titleText("a".repeat(199) + "\uD83D\uDE00" + "b".repeat(10))?.length == 199
     )
 
+    // Foreground rule for page-raised prompts (SEN-380):
+    // only the tab on screen, in a resumed, unstopped
+    // activity, may raise an approval or enter fullscreen.
+    check(
+        "foregroundForPrompt accepts the foreground tab",
+        PageFeaturePolicy.foregroundForPrompt(
+            isActiveTab = true, activityResumed = true, activityStopped = false
+        )
+    )
+    check(
+        "foregroundForPrompt refuses a background tab",
+        !PageFeaturePolicy.foregroundForPrompt(
+            isActiveTab = false, activityResumed = true, activityStopped = false
+        )
+    )
+    check(
+        "foregroundForPrompt refuses while paused",
+        !PageFeaturePolicy.foregroundForPrompt(
+            isActiveTab = true, activityResumed = false, activityStopped = false
+        )
+    )
+    check(
+        "foregroundForPrompt refuses while stopped",
+        !PageFeaturePolicy.foregroundForPrompt(
+            isActiveTab = true, activityResumed = true, activityStopped = true
+        )
+    )
+
+    // External-scheme handoff gate (SEN-381): the foreground
+    // conditions ride on top of the main-frame + gesture
+    // requirements.
+    fun handoff(
+        isMainFrame: Boolean = true,
+        hasGesture: Boolean = true,
+        isActiveTab: Boolean = true,
+        activityResumed: Boolean = true,
+        activityStopped: Boolean = false,
+        overlayVisible: Boolean = false,
+        addressEditing: Boolean = false,
+        modalPending: Boolean = false,
+    ): Boolean = PageFeaturePolicy.externalHandoffAllowed(
+        isMainFrame, hasGesture, isActiveTab, activityResumed,
+        activityStopped, overlayVisible, addressEditing, modalPending
+    )
+    check("handoff allowed in the plain foreground case", handoff())
+    check("handoff refused for a subframe", !handoff(isMainFrame = false))
+    check("handoff refused without a gesture", !handoff(hasGesture = false))
+    check("handoff refused from a background tab", !handoff(isActiveTab = false))
+    check("handoff refused while paused", !handoff(activityResumed = false))
+    check("handoff refused while stopped", !handoff(activityStopped = true))
+    check("handoff refused under an overlay", !handoff(overlayVisible = true))
+    check("handoff refused while editing the address", !handoff(addressEditing = true))
+    check("handoff refused while a prompt is pending", !handoff(modalPending = true))
+
+    // JS dialog titles (SEN-383): the requesting frame is
+    // named relative to the committed top page.
+    check(
+        "jsDialogTitle names the top page's own host",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://bank.example/login", "https://bank.example/home"
+        ) == "https://bank.example のページ"
+    )
+    check(
+        "jsDialogTitle names a cross-origin frame as embedded",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://evil.example/frame", "https://bank.example/home"
+        ) == "埋め込みページ（https://evil.example）"
+    )
+    check(
+        "jsDialogTitle names an origin-less child frame as embedded",
+        PageFeaturePolicy.jsDialogTitle(
+            "about:blank", "https://bank.example/home"
+        ) == "このページに埋め込まれたページ"
+    )
+    check(
+        "jsDialogTitle names an origin-less top page as this page",
+        PageFeaturePolicy.jsDialogTitle("about:blank", "about:blank") == "このページ"
+    )
+    check(
+        "jsDialogTitle names a same-origin subframe's host (it IS the top origin)",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://bank.example/frame", "https://bank.example/home"
+        ) == "https://bank.example のページ"
+    )
+    check(
+        "jsDialogTitle treats a scheme change as a different origin",
+        PageFeaturePolicy.jsDialogTitle(
+            "http://bank.example/frame", "https://bank.example/home"
+        ) == "埋め込みページ（http://bank.example）"
+    )
+    check(
+        "jsDialogTitle with no committed top yet reads embedded (safe side)",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://bank.example/frame", null
+        ) == "埋め込みページ（https://bank.example）"
+    )
+    check(
+        "jsDialogTitle with no request URL under an http top reads embedded",
+        PageFeaturePolicy.jsDialogTitle(
+            null, "https://bank.example/home"
+        ) == "このページに埋め込まれたページ"
+    )
+    check(
+        "jsDialogTitle with neither URL reads this page",
+        PageFeaturePolicy.jsDialogTitle(null, null) == "このページ"
+    )
+    check(
+        "jsDialogTitle sees through userinfo to the real host",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://bank.example@evil.com/frame", "https://bank.example/home"
+        ) == "埋め込みページ（https://evil.com）"
+    )
+    check(
+        "jsDialogTitle treats a different port as a different origin",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://bank.example:8443/frame", "https://bank.example/home"
+        ) == "埋め込みページ（https://bank.example）"
+    )
+    check(
+        "jsDialogTitle folds case in the origin comparison",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://BANK.example/frame", "https://bank.example/home"
+        ) == "https://bank.example のページ"
+    )
+    check(
+        "jsDialogTitle keeps the default port distinct (no port normalization)",
+        PageFeaturePolicy.jsDialogTitle(
+            "https://bank.example:443/frame", "https://bank.example/home"
+        ) == "埋め込みページ（https://bank.example）"
+    )
+
     println("PageFeaturePolicyTest: $checks checks, $failures failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

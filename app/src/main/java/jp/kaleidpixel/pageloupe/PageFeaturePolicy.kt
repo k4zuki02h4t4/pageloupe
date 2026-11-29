@@ -268,6 +268,82 @@ object PageFeaturePolicy {
     }
 
     /**
+     * The one foreground rule for page-raised prompts and
+     * fullscreen (audit run-3, SEN-380): the asking tab must
+     * be the tab on screen AND the activity must be in the
+     * foreground. A page's script keeps running while the
+     * activity is stopped, and an approval raised then would
+     * sit already-armed (its arm delay runs from show(), not
+     * from the moment the user sees it) when the user comes
+     * back; a fullscreen entered then shows its origin toast
+     * to nobody. Every page-prompt entrance consults this —
+     * JS dialogs and popups always did; downloads, permission
+     * requests and fullscreen now do too.
+     */
+    fun foregroundForPrompt(
+        isActiveTab: Boolean,
+        activityResumed: Boolean,
+        activityStopped: Boolean,
+    ): Boolean = isActiveTab && activityResumed && !activityStopped
+
+    /**
+     * Whether a page-driven external-scheme navigation may
+     * leave the browser for another app (audit run-3,
+     * SEN-381): a main-frame, gestured navigation from the
+     * tab on screen, in the foreground, with nothing of the
+     * user's own in the way. hasGesture() alone is not proof
+     * of presence — a tap's transient activation outlives a
+     * tab switch, an overlay and the activity's stop by
+     * seconds, and a background tab's script keeps running,
+     * so the same foreground conditions the popup gate
+     * (canOpenPopup) requires apply here too.
+     */
+    fun externalHandoffAllowed(
+        isMainFrame: Boolean,
+        hasGesture: Boolean,
+        isActiveTab: Boolean,
+        activityResumed: Boolean,
+        activityStopped: Boolean,
+        overlayVisible: Boolean,
+        addressEditing: Boolean,
+        modalPending: Boolean,
+    ): Boolean =
+        isMainFrame && hasGesture &&
+            foregroundForPrompt(isActiveTab, activityResumed, activityStopped) &&
+            !overlayVisible && !addressEditing && !modalPending
+
+    /**
+     * The title of a native JS dialog (audit run-3,
+     * SEN-383): the requesting frame is compared with the
+     * committed top page, not just named on its own. A
+     * request whose origin differs from the top page's —
+     * including a request with no origin of its own (an
+     * about:blank / srcdoc child frame) under a top page
+     * that has one — is titled as what it is, an embedded
+     * page, so it cannot borrow the address bar's identity.
+     * A request from the top page itself keeps the standing
+     * rule: its displayable host, or "this page" when it has
+     * none.
+     */
+    fun jsDialogTitle(requestUrl: String?, topUrl: String?): String {
+        val host = displayHost(requestUrl)
+        val named = if (host != null) {
+            val scheme = requestUrl?.substringBefore("://")?.lowercase() ?: ""
+            "$scheme://$host"
+        } else {
+            null
+        }
+        val embedded = JsDialogResetPolicy.suppressionOrigin(requestUrl) !=
+            JsDialogResetPolicy.suppressionOrigin(topUrl)
+        return when {
+            embedded && named != null -> "埋め込みページ（$named）"
+            embedded -> "このページに埋め込まれたページ"
+            named != null -> "$named のページ"
+            else -> "このページ"
+        }
+    }
+
+    /**
      * Free text of page origin safe to SHOW the user (the
      * permission prompt shows the full origin, scheme included,
      * because http-vs-https is part of the decision): control,

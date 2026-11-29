@@ -179,6 +179,20 @@ class BrowserTab(
         fun canOpenPopup(tab: BrowserTab): Boolean
 
         /**
+         * Whether a page-driven external-scheme navigation
+         * (tel:, mailto:, an app deep link) from [tab] may
+         * leave the browser for another app right now
+         * (SEN-381): the navigation must be a gestured
+         * main-frame one from the tab on screen, in the
+         * foreground, with no overlay, address edit or
+         * pending prompt in the way — a tap's transient
+         * activation outlives a tab switch and the
+         * activity's stop, so the gesture alone is not
+         * proof the user is present for THIS tab.
+         */
+        fun canHandOffExternal(tab: BrowserTab, isMainFrame: Boolean, hasGesture: Boolean): Boolean
+
+        /**
          * A page popup (window.open / target=_blank) tried to
          * navigate to an http(s) URL: popups are normalized
          * into real tabs (SEN-286). The implementation opens a
@@ -479,6 +493,56 @@ class BrowserTab(
     var permissionWebViewCancels: Int = 0
 
     /**
+     * A camera/microphone capture was granted to this tab's
+     * current document (SEN-382): set by the listener at
+     * grant time, cleared only when the document is actually
+     * REPLACED (fireDocumentReplaced) — not when a load
+     * merely starts, since a load can end without committing
+     * (a 204, an aborted navigation) and leave the granted
+     * document, and its capture, in place. The host cannot
+     * stop individual media tracks, so this record is what
+     * lets the listener end the capture — by replacing the
+     * document — when the tab leaves the foreground, and it
+     * must survive until that replacement is real, or a
+     * refused replacement would disarm the stop for good
+     * (review round 1 of v0.46.0).
+     */
+    var mediaCaptureGranted: Boolean = false
+
+    /**
+     * A capture stop (SEN-382) is in flight for this tab:
+     * the listener is replacing the document to end the
+     * capture, and a beforeunload raised by that replacement
+     * is answered "leave" at once — answered "stay" by the
+     * foreground gate instead, it would veto the very
+     * navigation that ends the capture. The window is the
+     * stop's own navigation only: cleared at the next
+     * main-frame load start (the stop's beforeunload is
+     * raised before that) and at document replacement, so a
+     * stop that somehow never replaces the document cannot
+     * leave later, unrelated beforeunloads being answered
+     * unasked (review round 2 of v0.46.0).
+     */
+    var captureStopPending: Boolean = false
+
+    /**
+     * The deferred URL currently held by this tab is the
+     * capture stop's stash (SEN-382), and the stop's own
+     * blank replacement has not landed yet: that one
+     * replacement keeps the stash, every other replacement
+     * ends it (fireDocumentReplaced). Set by the listener
+     * together with the stash; also disarmed when a load
+     * other than the stop's blank starts (onPageStarted) —
+     * a navigation that supersedes the stop's (the user
+     * going home, say) must not inherit the keep. The
+     * discrimination is this mark, not the committed URL's
+     * spelling: the home page's internal blank commit
+     * reports about:blank too, without ever touching
+     * lastCommittedUrl (review round 3 of v0.46.0).
+     */
+    var captureStopBlankArmed: Boolean = false
+
+    /**
      * The last URL this tab actually COMMITTED as a page (set
      * ONLY from doUpdateVisitedHistory, the commit signal).
      * Unlike [currentUrl], which follows onPageStarted and
@@ -751,6 +815,28 @@ class BrowserTab(
      * it, so an exception is logged, never propagated.
      */
     private fun fireDocumentReplaced() {
+        // The document a capture was granted to is gone, and
+        // its tracks with it (SEN-382): the grant record and
+        // any in-flight capture stop end here — at actual
+        // replacement, not at load start (review round 1 of
+        // v0.46.0).
+        mediaCaptureGranted = false
+        captureStopPending = false
+        // The capture stop's deferred-URL stash (SEN-382)
+        // survives exactly one replacement — the stop's own
+        // blank. Any other replacement ends the deferred
+        // state: a tab with a committed document is its
+        // current URL again. (A genuine deferred URL never
+        // reaches here still set — switchTo consumes it
+        // before the load starts — so what this clears can
+        // only be the stash, or the leftover of a tab that
+        // has already loaded.) The mark, not the URL's
+        // spelling, makes the call (review round 3).
+        val stopBlank = captureStopBlankArmed
+        captureStopBlankArmed = false
+        if (!stopBlank && deferredUrl != null) {
+            deferredUrl = null
+        }
         try {
             listener.onDocumentReplaced(this)
         } catch (e: Exception) {
@@ -1033,6 +1119,23 @@ class BrowserTab(
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 DebugLog.log("nav", "page started")
+                // The capture stop's instant-answer window
+                // (SEN-382) ends with the next main-frame load
+                // start: the stop's own beforeunload is raised
+                // BEFORE this callback, so bounding the flag
+                // here confines the instant answer to the
+                // stop's own navigation — a flag that somehow
+                // outlived it must not go on answering later,
+                // unrelated beforeunloads (review round 2 of
+                // v0.46.0). Document replacement clears it too.
+                captureStopPending = false
+                // A load other than the stop's blank
+                // supersedes the stop's navigation: its
+                // replacement must not inherit the stash-keep
+                // (SEN-382, review round 3 of v0.46.0). The
+                // stop's own load reports about:blank here;
+                // the home load reports the home URL.
+                if (url != "about:blank") captureStopBlankArmed = false
                 // This tab moving on ends any popup it left
                 // undecided: a probe that has not navigated by
                 // the time its opener navigates is stale, and
@@ -1423,6 +1526,23 @@ class BrowserTab(
                         "nav",
                         "external scheme blocked (mainFrame=${request.isForMainFrame} " +
                             "gesture=${request.hasGesture()}): ${scheme.take(32)}"
+                    )
+                    return true
+                }
+                if (!listener.canHandOffExternal(
+                        this@BrowserTab, request.isForMainFrame, request.hasGesture()
+                    )
+                ) {
+                    // The foreground gate (SEN-381): the gesture
+                    // is real but stale — the user has since
+                    // switched tabs, opened an overlay or left
+                    // the app, and this (possibly background)
+                    // tab's script must not launch another app
+                    // over what the user is looking at now.
+                    userNavArmed = false
+                    DebugLog.log(
+                        "nav",
+                        "external scheme blocked (not in the foreground): ${scheme.take(32)}"
                     )
                     return true
                 }

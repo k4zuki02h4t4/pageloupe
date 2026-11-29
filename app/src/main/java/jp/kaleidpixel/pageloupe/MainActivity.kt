@@ -7422,6 +7422,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             }
             pendingPermission.takeIf { it.tab === prev }
                 ?.let { denyPermission(it, "tab switched away") }
+            // And a granted camera/microphone capture ends
+            // (SEN-382): it must not keep running in the tab
+            // the user just left.
+            stopMediaCapture(prev)
             // And its translation run (run-3 hardening): the
             // run's consent dialog names the page it would
             // translate, and must not surface over the tab the
@@ -8434,6 +8438,9 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // for this tab. (Page-started would fire for loads
         // that never commit, falsely resetting a live document.)
         pageTranslators[tab]?.onNewDocument()
+        // The capture stop's deferred-URL stash (SEN-382) is
+        // ended in BrowserTab.fireDocumentReplaced, under its
+        // armed mark — not here (review round 3 of v0.46.0).
     }
 
     override fun onPageStarted(tab: BrowserTab, userInitiated: Boolean) {
@@ -8682,21 +8689,53 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         return kinds.joinToString("+")
     }
 
+    /**
+     * The one foreground predicate for page-raised prompts
+     * and fullscreen (SEN-380): the pure rule is
+     * PageFeaturePolicy.foregroundForPrompt; this only reads
+     * the activity's state for it. Downloads, permission
+     * requests, fullscreen and JS dialogs all consult it, so
+     * an approval can never be raised — and its arm delay
+     * spent — while the user is away.
+     */
+    private fun isForegroundFor(tab: BrowserTab): Boolean =
+        PageFeaturePolicy.foregroundForPrompt(
+            tab === activeTab, activityResumed, activityStopped
+        )
+
     override fun canOpenPopup(tab: BrowserTab): Boolean =
         // The tab on screen, while the activity is in the
-        // foreground: after onStop the page's script keeps
+        // foreground (isForegroundFor, the one predicate —
+        // SEN-380): after onStop the page's script keeps
         // running, and a tap's transient activation outlives
         // the stop by seconds — a popup STARTED then must not
-        // slip past the backgrounding expiry (SEN-318).
-        // (activityResumed already implies !activityStopped;
-        // both are stated so the foreground requirement reads
-        // at a glance — SEN-322.) The editing and prompt
-        // conditions mirror the expiry events on the other
-        // side: a popup must not START while the user is
-        // typing a URL or reading a prompt either (SEN-327).
-        tab === activeTab && activityResumed && !activityStopped &&
+        // slip past the backgrounding expiry (SEN-318). The
+        // editing and prompt conditions mirror the expiry
+        // events on the other side: a popup must not START
+        // while the user is typing a URL or reading a prompt
+        // either (SEN-327).
+        isForegroundFor(tab) &&
             !isAnyOverlayVisible() && !addressEditing &&
             !isUserModalPending()
+
+    override fun canHandOffExternal(
+        tab: BrowserTab,
+        isMainFrame: Boolean,
+        hasGesture: Boolean
+    ): Boolean =
+        // The handoff gate (SEN-381): the same foreground
+        // conditions as the popup gate, evaluated through the
+        // pure rule so the matrix is unit-tested. A tap's
+        // transient activation outlives a tab switch, an
+        // overlay and the activity's stop by seconds, and a
+        // background tab's script keeps running — gesture
+        // alone must not launch another app over whatever the
+        // user is looking at now.
+        PageFeaturePolicy.externalHandoffAllowed(
+            isMainFrame, hasGesture,
+            tab === activeTab, activityResumed, activityStopped,
+            isAnyOverlayVisible(), addressEditing, isUserModalPending()
+        )
 
     override fun onPopupTab(tab: BrowserTab, url: String) {
         // A late probe callback must not open a tab for an
@@ -8747,6 +8786,16 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // host, and a background tab's prompt would be mistaken
             // for the visible page's.
             DebugLog.log("download", "refused (background tab), secret=${ask.secret}")
+            return
+        }
+        if (!isForegroundFor(tab)) {
+            // The activity itself is not in the foreground
+            // (SEN-380): the page's script keeps running while
+            // stopped, and a confirmation raised now would sit
+            // already-armed — its arm delay spent unseen — when
+            // the user returns. Refused, not queued; the page
+            // can offer the download again in the foreground.
+            DebugLog.log("download", "refused (activity not in foreground), secret=${ask.secret}")
             return
         }
         if (tab.downloadPromptSuppressed) {
@@ -9230,7 +9279,34 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         message: String?,
         defaultValue: String?
     ) {
-        if (entry.tab !== activeTab || !activityResumed || activityStopped) {
+        if (entry.kind == PageFeaturePolicy.JsDialogKind.BEFORE_UNLOAD &&
+            entry.tab.captureStopPending
+        ) {
+            // This beforeunload belongs to the app's own
+            // capture stop (SEN-382): the listener is
+            // replacing the document to end a granted
+            // capture, and the foreground gate below would
+            // answer "stay" — vetoing the very navigation
+            // that ends the capture and leaving it running
+            // in a background tab for good. Answer "leave"
+            // at once. The offer keeps the single-answer
+            // bookkeeping; if it fails (a dialog is already
+            // pending), the result is confirmed directly,
+            // because an unanswered beforeunload stalls the
+            // WebView on it.
+            if (pendingJsDialog.offer(entry)) {
+                answerJsDialog(entry, confirmed = true)
+            } else {
+                try {
+                    entry.result.confirm()
+                } catch (_: Exception) {
+                    // The requesting WebView may already be gone.
+                }
+            }
+            DebugLog.log("jsdialog", "beforeunload answered for the capture stop")
+            return
+        }
+        if (!isForegroundFor(entry.tab)) {
             // Only the tab on screen may put a dialog up
             // (SEN-301): the framework's built-in dialogs appear
             // over whatever tab is showing, so a background
@@ -9358,18 +9434,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // from this tab must not decide behind it (SEC-155,
         // the same rule as the other prompts).
         entry.tab.expirePopupProbes()
-        // The title names the requesting origin — host through
-        // the shared display rule, so display trickery shows as
-        // unknown rather than going on screen verbatim. A page
-        // with no displayable host (data:, about:) is just
-        // "this page": it must not borrow a name either.
-        val host = PageFeaturePolicy.displayHost(url)
-        val title = if (host != null) {
-            val scheme = url?.substringBefore("://")?.lowercase() ?: ""
-            "$scheme://$host のページ"
-        } else {
-            "このページ"
-        }
+        // The title names the requesting frame RELATIVE to
+        // the committed top page (SEN-383): the pure rule
+        // compares origins, so a cross-origin frame — or an
+        // origin-less child frame (about:blank, srcdoc) of an
+        // http(s) page — is titled as an embedded page and
+        // cannot borrow the address bar's identity, while a
+        // request from the top page itself keeps the standing
+        // rule (its displayable host, or "this page").
+        val title = PageFeaturePolicy.jsDialogTitle(url, entry.tab.lastCommittedUrl)
         val builder = android.app.AlertDialog.Builder(this)
             .setTitle(title)
             // The dialog-body rule (SEN-346), not the origin
@@ -9382,20 +9455,23 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // page to stop asking. beforeunload never carries it
         // (it is exempt from the policy entirely). The option
         // binds the COMMITTED page's origin (entry.origin),
-        // so it is offered only when the asking frame is that
-        // page — its origin matches, or it has none to name
-        // (the title then reads "this page" too). A named
-        // cross-origin frame's dialogs are NOT offered the
-        // option (review round 2 of v0.44.3, SEN-R2-1): the
-        // title names the frame, the record would bind the
-        // page around it, and selling one as the other
+        // so it is offered only when the asking frame IS that
+        // page — its origin equals the committed one (both
+        // null counts: an origin-less top page asking for
+        // itself). A frame the title rule judges embedded —
+        // a named cross-origin frame, or an origin-less child
+        // frame of an http(s) page — is NOT offered the
+        // option (review round 2 of v0.44.3, SEN-R2-1;
+        // tightened in v0.46.0 with SEN-383): the title now
+        // names it an embedded page, the record would bind
+        // the page around it, and selling one as the other
         // misleads. Such floods are left to the hard cap.
         val flood = entry.tab.jsDialogFlood
         val requestOrigin = JsDialogResetPolicy.suppressionOrigin(url)
         val suppressCheck =
             if (entry.kind != PageFeaturePolicy.JsDialogKind.BEFORE_UNLOAD &&
                 flood.offerSuppressOption(entry.origin) &&
-                (requestOrigin == null || requestOrigin == entry.origin)
+                requestOrigin == entry.origin
             ) {
                 android.widget.CheckBox(this).apply {
                     text = "このページのダイアログを今後表示しない"
@@ -9575,6 +9651,16 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // again once it is in front.
             denyQuietly(request)
             DebugLog.log("perm", "denied (background tab) origin=${permissionOriginForLog(tab, request)}")
+            return
+        }
+        if (!isForegroundFor(tab)) {
+            // The activity itself is not in the foreground
+            // (SEN-380): same rule as the download confirmation
+            // — a prompt raised while the user is away would be
+            // answered on return with its arm delay already
+            // spent. Denied, not queued.
+            denyQuietly(request)
+            DebugLog.log("perm", "denied (activity not in foreground) origin=${permissionOriginForLog(tab, request)}")
             return
         }
         if (request.origin == null || request.origin.toString().isBlank()) {
@@ -9776,11 +9862,97 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private fun grantPermission(entry: PendingPermission, grantable: List<String>) {
         try {
             entry.request.grant(grantable.toTypedArray())
+            // The grant is recorded on the tab (SEN-382): it
+            // is the only handle the app has on the capture
+            // that follows, and losing the foreground ends it
+            // (stopMediaCapture).
+            entry.tab.mediaCaptureGranted = true
             DebugLog.log("perm", "granted by user")
+            if (activityStopped || entry.tab !== activeTab) {
+                // The grant landed while the tab was not on
+                // screen in a live activity (the OS permission
+                // answer can arrive after onStop, whose
+                // retirement now spares an OS-pending entry —
+                // review round 1 of v0.46.0): the approval
+                // stands, but a capture must not START in the
+                // background either, so it is ended at once.
+                // The condition is stopped-or-not-shown, NOT
+                // the full foreground predicate (review round
+                // 2): an OS permission result is delivered
+                // BEFORE onResume, so requiring resumed would
+                // stop every first-time grant — the pause for
+                // the OS dialog is transient, and the stops
+                // and retirements that follow guard the rest.
+                stopMediaCapture(entry.tab)
+            }
         } catch (_: Exception) {
             // The requesting WebView may already be gone.
             DebugLog.log("perm", "grant failed (WebView gone?)")
         }
+    }
+
+    /**
+     * End a tab's granted camera/microphone capture
+     * (SEN-382). The host has no API to stop individual
+     * MediaStreamTracks, and WebView.onPause only pauses
+     * media best-effort — the one ending the app can
+     * guarantee is the document's, so the tab is navigated
+     * to about:blank: every track ends with the document
+     * that held them. A reload would not do: a page can
+     * veto it through beforeunload, and a POST page's
+     * reload is refused by the default dontResend (review
+     * round 1 of v0.46.0) — either way the document, and
+     * the capture, would survive. Navigating away resends
+     * nothing and fetches nothing. The grant record is NOT
+     * cleared here: it clears when the document is actually
+     * replaced (fireDocumentReplaced), so if this
+     * navigation somehow does not replace the document, the
+     * next foreground loss stops the capture again. The
+     * cost is the page itself, and the return differs by
+     * path (REVIEW.md, page features): switching back to
+     * the tab reloads the page from the stash below, while
+     * returning to the app after an onStop stop leaves the
+     * blank tab as it is — no automatic reload, since a
+     * return can also be a file picker's, whose result must
+     * land in the document that asked — and the user goes
+     * Back or re-switches to reload it. Accepted for
+     * the guarantee: a capture must not continue unobserved
+     * in a background tab or a stopped app, and the host
+     * cannot observe whether the page already stopped its
+     * own tracks, so the stop does not ask.
+     */
+    private fun stopMediaCapture(tab: BrowserTab) {
+        if (!tab.mediaCaptureGranted) return
+        tab.captureStopPending = true
+        // The blank page replaces the page as the tab's
+        // current URL, and the session saves read the current
+        // URL — the page's URL would be lost across a cold
+        // start (review round 2 of v0.46.0). Stash it in the
+        // tab's deferred URL instead: the save paths already
+        // prefer a deferred URL, and returning to the tab
+        // loads the page afresh. The stash is kept across
+        // exactly the stop's own blank replacement and
+        // dropped at any other (BrowserTab.fireDocumentReplaced,
+        // under captureStopBlankArmed). The trade is the
+        // tab's back/forward history, which the fresh load
+        // replaces.
+        val from = tab.lastCommittedUrl
+        if (from != null && isWebLink(from) &&
+            (tab.deferredUrl == null || tab.deferredUrl == from)
+        ) {
+            // deferredUrl == from is a previous stop's stash
+            // of this same page (its blank never landed):
+            // re-arm, or this stop's blank replacement would
+            // drop the stash it exists to keep (review round
+            // 4 of v0.46.0). A genuine deferred URL names a
+            // page the tab has not committed, so it never
+            // equals `from` here.
+            tab.deferredUrl = from
+            tab.captureStopBlankArmed = true
+        }
+        DebugLog.log("perm", "capture stopped (tab left the foreground)")
+        tab.webView.stopLoading()
+        tab.webView.loadUrl("about:blank")
     }
 
     private fun denyPermission(entry: PendingPermission, reason: String, suppress: Boolean = false) {
@@ -9849,6 +10021,17 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // same rule as permission requests and downloads).
             callback.onCustomViewHidden()
             DebugLog.log("page", "fullscreen refused (background tab), secret=${tab.secret}")
+            return
+        }
+        if (!isForegroundFor(tab)) {
+            // The activity itself is not in the foreground
+            // (SEN-380): entering fullscreen now would spend
+            // the origin toast on nobody, and the user would
+            // return to a full-screen page — one that can draw
+            // a fake browser UI — with no notice of where it
+            // came from.
+            callback.onCustomViewHidden()
+            DebugLog.log("page", "fullscreen refused (activity not in foreground), secret=${tab.secret}")
             return
         }
         if (fullscreen.isPending()) {
@@ -10245,6 +10428,33 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // background page's script is not left parked on an
         // unanswered result.
         activeTab?.let { retireJsDialog(it) }
+        // The same foreground rule retires the visible tab's
+        // pending download and permission approvals (SEN-380):
+        // an approval must not outlive the foreground that
+        // raised it, armed and waiting for the user's return.
+        // Mirrors the tab-switch retirement in switchTo.
+        pendingDownload.takeIf { it.tab === activeTab }?.let {
+            it.dialog?.let { d -> if (d.isShowing) d.dismiss() }
+        }
+        // An entry the user already approved at the site
+        // prompt, still waiting on the OS permission answer,
+        // is spared (review round 1 of v0.46.0): on devices
+        // where the OS dialog itself stops the activity,
+        // retiring here would deny the request moments before
+        // the OS answer arrives and make a first-time grant
+        // impossible. The answer handler decides it; if the
+        // grant lands in the background, grantPermission ends
+        // the capture at once.
+        pendingPermission.takeIf { it.tab === activeTab && !it.siteApproved }
+            ?.let { denyPermission(it, "activity stopped") }
+        // Fullscreen ends too: its origin toast was spent on
+        // entry, and a full-screen page must not be what the
+        // user returns to unannounced (SEN-380).
+        if (fullscreen.isPending()) hideCustomView()
+        // And a granted camera/microphone capture ends
+        // (SEN-382): the app does not let a capture outlive
+        // the foreground.
+        activeTab?.let { stopMediaCapture(it) }
         // The DevTools session is a live bridge into every tab; it
         // ends when the app leaves the foreground rather than
         // lingering in the background.

@@ -320,19 +320,35 @@ class PageTranslator(
         DebugLog.log("translate", "extract start")
         tab.webView.evaluateJavascript(extractScript(key)) { result ->
             if (gen != generation) return@evaluateJavascript
-            val extracted = parseExtracted(result)
-            if (extracted == null || extracted.origin != origin) {
+            // The script answers with the payload's LENGTH
+            // only (SEN-384): the length is checked against
+            // the cap before the payload itself crosses the
+            // bridge in bounded slices.
+            val total = parseReportedLength(result)
+            if (total == null ||
+                !BridgeChunks.acceptTotal(total, MAX_EXTRACT_RESULT_CHARS)
+            ) {
                 failRun(gen, FailReason.EXTRACT)
                 return@evaluateJavascript
             }
-            val work = TranslatePlan.buildWork(extracted.texts, extracted.title, extracted.capped)
-            if (work.items.isEmpty()) {
-                endRun(gen)
-                host.toast(TranslateNotice.NO_TEXT)
-                return@evaluateJavascript
+            pullBridgeResult(gen, key, "payload", total) { assembled ->
+                if (gen != generation) return@pullBridgeResult
+                val extracted = parseExtracted(assembled)
+                if (extracted == null || extracted.origin != origin) {
+                    failRun(gen, FailReason.EXTRACT)
+                    return@pullBridgeResult
+                }
+                val work = TranslatePlan.buildWork(
+                    extracted.texts, extracted.title, extracted.capped
+                )
+                if (work.items.isEmpty()) {
+                    endRun(gen)
+                    host.toast(TranslateNotice.NO_TEXT)
+                    return@pullBridgeResult
+                }
+                ensureMlKitInitialized(tab.webView.context)
+                detectAndTranslate(gen, work, extracted.lang, extracted.groups)
             }
-            ensureMlKitInitialized(tab.webView.context)
-            detectAndTranslate(gen, work, extracted.lang, extracted.groups)
         }
     }
 
@@ -941,33 +957,73 @@ class PageTranslator(
         val payload = JSONObject()
         payload.put("nodes", nodes)
         if (translatedTitle != null) payload.put("title", translatedTitle)
+        // The wrapper validates the apply's return before it
+        // crosses (review round 2 of v0.46.0): the state
+        // object lives in the page's world and can be
+        // REPLACED wholesale, so a forged T.apply could
+        // return a string of any length — materialized in
+        // the app process before any Kotlin-side check —
+        // unless the last value out is verified here, with
+        // the same typeof discipline as every other bridge
+        // return. A genuine apply returns a number (the
+        // stored answer's length); anything else is folded
+        // to the refusal literal.
         val script = "(function(){var T=window['" + key + "'];" +
             "if(!T||location.origin!==" + JSONObject.quote(origin) + ")return 'mismatch';" +
-            "return T.apply(" + payload.toString() + ");})()"
+            "var r=T.apply(" + payload.toString() + ");" +
+            "return (typeof r==='number') ? r : 'mismatch';})()"
         applyInFlight = true
         tab.webView.evaluateJavascript(script) { result ->
-            applyInFlight = false
+            // applyInFlight stays TRUE past this callback,
+            // until the answer pull below settles (review
+            // round 1 of v0.46.0): the apply has already
+            // written to the page, and a cancel or timeout
+            // landing mid-pull must settle through the
+            // restore path in settle(), not drop the state
+            // object and strand a translated page.
             if (gen != generation) return@evaluateJavascript
-            val applied = parseApplyResult(result)
-            if (applied == null || (applied.first == 0 && nodes.length() > 0)) {
+            // The apply answers with its result's LENGTH
+            // only (SEN-384), or the literal "mismatch" when
+            // the state key or origin did not check out.
+            if (decodeBridgeString(result) == "mismatch") {
+                applyInFlight = false
                 DebugLog.log("translate", "apply rejected")
                 failRun(gen, FailReason.APPLY)
                 return@evaluateJavascript
             }
-            endRun(gen, translated = true)
-            DebugLog.log(
-                "translate",
-                "translate done nodes=${work.items.size} applied=${applied.first} " +
-                    "skipped=${applied.second} failed=$failedCount truncated=${work.truncated}"
-            )
-            host.toast(
-                when {
-                    failedCount > 0 -> TranslateNotice.PARTIALLY_FAILED
-                    work.truncated -> TranslateNotice.TRANSLATED_PARTIAL
-                    skippedBlocks -> TranslateNotice.TRANSLATED_WITH_SKIPS
-                    else -> TranslateNotice.TRANSLATED
+            val total = parseReportedLength(result)
+            if (total == null ||
+                !BridgeChunks.acceptTotal(total, MAX_APPLY_RESULT_CHARS)
+            ) {
+                applyInFlight = false
+                DebugLog.log("translate", "apply rejected")
+                failRun(gen, FailReason.APPLY)
+                return@evaluateJavascript
+            }
+            pullBridgeResult(gen, key, "answer", total) { assembled ->
+                applyInFlight = false
+                if (gen != generation) return@pullBridgeResult
+                val applied = parseApplyResult(assembled)
+                if (applied == null || (applied.first == 0 && nodes.length() > 0)) {
+                    DebugLog.log("translate", "apply rejected")
+                    failRun(gen, FailReason.APPLY)
+                    return@pullBridgeResult
                 }
-            )
+                endRun(gen, translated = true)
+                DebugLog.log(
+                    "translate",
+                    "translate done nodes=${work.items.size} applied=${applied.first} " +
+                        "skipped=${applied.second} failed=$failedCount truncated=${work.truncated}"
+                )
+                host.toast(
+                    when {
+                        failedCount > 0 -> TranslateNotice.PARTIALLY_FAILED
+                        work.truncated -> TranslateNotice.TRANSLATED_PARTIAL
+                        skippedBlocks -> TranslateNotice.TRANSLATED_WITH_SKIPS
+                        else -> TranslateNotice.TRANSLATED
+                    }
+                )
+            }
         }
     }
 
@@ -1186,17 +1242,116 @@ class PageTranslator(
         val groups: List<Int>,
     )
 
-    /** The extract script returns a JSON string, which the
-     * evaluateJavascript bridge itself JSON-encodes once more:
-     * unwrap the outer string first, then parse the object.
-     * Oversized or malformed results are refused whole: the
+    /** A bridge answer that is a bare number: the reported
+     * length of a stored result (SEN-384). Anything else —
+     * a string, null, an empty answer from a dead renderer —
+     * is not a length. */
+    private fun parseReportedLength(result: String?): Int? =
+        result?.trim()?.toIntOrNull()
+
+    /** Decode one bridge answer that is a JSON string (the
+     * bridge JSON-encodes a script's string result). Null
+     * when the answer is not a string. */
+    private fun decodeBridgeString(result: String?): String? {
+        if (result == null) return null
+        return try {
+            JSONTokener(result).nextValue() as? String
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Pull a stored script result (T.extra.[field] of the
+     * run's state object) across the bridge in bounded
+     * slices (SEN-384, BridgeChunks): [total] is the length
+     * the script reported up front, already checked against
+     * the caller's cap. Each slice must arrive with exactly
+     * the requested length; a mismatch, an undecodable
+     * answer or a dead renderer ends the pull with null.
+     * A superseded generation stops silently — the new
+     * generation owns the run.
+     */
+    private fun pullBridgeResult(
+        gen: Int,
+        key: String,
+        field: String,
+        total: Int,
+        onDone: (String?) -> Unit,
+    ) {
+        val sb = StringBuilder(total)
+        // The stored string has done its job once the pull
+        // ends, whichever way it ends: drop it page-side so a
+        // translated document does not carry a second copy of
+        // its own text for its whole lifetime (review round 1
+        // of v0.46.0). Fire and forget.
+        fun finish(value: String?) {
+            tab.webView.evaluateJavascript(
+                "(function(){var T=window['" + key + "'];" +
+                    "if(T&&T.extra)T.extra." + field + "=null;})()",
+                null
+            )
+            onDone(value)
+        }
+        fun step(from: Int) {
+            if (gen != generation) return
+            if (from >= total) {
+                finish(sb.toString())
+                return
+            }
+            val end = BridgeChunks.chunkEnd(total, from)
+            // The slice is validated IN the page before it
+            // crosses (review round 1 of v0.46.0): typeof and
+            // a primitive string's length cannot be replaced
+            // by page code, so a subverted substring (or a
+            // getter standing in for the stored value) can
+            // only produce a refusal here, never an unbounded
+            // string in the app process. The end is also
+            // pulled one unit short when it would split a
+            // surrogate pair, which the bridge's UTF-8
+            // conversion would otherwise mangle into U+FFFD;
+            // the app side accepts that one-unit-short slice
+            // and advances by what actually arrived.
+            val script = "(function(){var T=window['" + key + "'];" +
+                "if(!T||!T.extra)return null;" +
+                "var s=T.extra." + field + ";" +
+                "if(typeof s!=='string')return null;" +
+                "var e=" + end + ";" +
+                "if(e<s.length&&e-" + from + ">1){" +
+                "var ch=s.charCodeAt(e-1);" +
+                "if(ch>=0xD800&&ch<=0xDBFF)e--;}" +
+                "var c=s.substring(" + from + ",e);" +
+                "return (typeof c==='string'&&c.length===e-" + from + ")?c:null;})()"
+            tab.webView.evaluateJavascript(script) { result ->
+                if (gen != generation) return@evaluateJavascript
+                val chunk = decodeBridgeString(result)
+                if (chunk == null ||
+                    !BridgeChunks.chunkLengthOk(total, from, chunk.length)
+                ) {
+                    finish(null)
+                    return@evaluateJavascript
+                }
+                sb.append(chunk)
+                // Each settled slice re-arms the watchdog: it
+                // bounds the silence between callbacks, never
+                // the length of a healthy pull.
+                armWatchdog(gen, PHASE_TIMEOUT_MS)
+                step(from + chunk.length)
+            }
+        }
+        step(0)
+    }
+
+    /** Parse the extraction payload, assembled by
+     * [pullBridgeResult] from the string the extract script
+     * stored page-side (SEN-384). The length check stays as
+     * a backstop. Malformed results are refused whole: the
      * page controls the script's environment, so its output
      * is untrusted input. */
-    private fun parseExtracted(result: String?): Extracted? {
-        if (result == null || result.length > MAX_EXTRACT_RESULT_CHARS) return null
+    private fun parseExtracted(payload: String?): Extracted? {
+        if (payload == null || payload.length > MAX_EXTRACT_RESULT_CHARS) return null
         return try {
-            val outer = JSONTokener(result).nextValue() as? String ?: return null
-            val obj = JSONObject(outer)
+            val obj = JSONObject(payload)
             val arr = obj.optJSONArray("texts") ?: JSONArray()
             val texts = ArrayList<String>(arr.length())
             for (i in 0 until arr.length()) texts.add(arr.optString(i, ""))
@@ -1235,19 +1390,17 @@ class PageTranslator(
         }
     }
 
-    /** The apply script answers a JSON object string with the
-     * applied/skipped counts, or the literal "mismatch" when
-     * the state key or origin did not check out. The answer is
-     * a few dozen characters by construction, so the ceiling
-     * is small; the page produces this string (it can replace
-     * JSON.stringify), and a deeply nested forgery must not
-     * take the UI thread down with it. */
-    private fun parseApplyResult(result: String?): Pair<Int, Int>? {
-        if (result == null || result.length > MAX_APPLY_RESULT_CHARS) return null
+    /** Parse the apply answer, assembled by
+     * [pullBridgeResult] from the string T.apply stored
+     * page-side (SEN-384). The answer is two small counts,
+     * a few dozen characters by construction, so the
+     * ceiling is small; the page produces this string (it
+     * can replace JSON.stringify), and a deeply nested
+     * forgery must not take the UI thread down with it. */
+    private fun parseApplyResult(assembled: String?): Pair<Int, Int>? {
+        if (assembled == null || assembled.length > MAX_APPLY_RESULT_CHARS) return null
         return try {
-            val outer = JSONTokener(result).nextValue() as? String ?: return null
-            if (outer == "mismatch") return null
-            val obj = JSONObject(outer)
+            val obj = JSONObject(assembled)
             Pair(obj.optInt("applied", 0), obj.optInt("skipped", 0))
         } catch (e: Exception) {
             null
@@ -1456,7 +1609,7 @@ class PageTranslator(
   }
   walkFrames(document, 0);
   var texts = nodes.map(function(x) { return x.nodeValue; });
-  var T = { nodes: nodes, orig: texts.slice(), origTitle: document.title, applied: {}, extra: { title: null } };
+  var T = { nodes: nodes, orig: texts.slice(), origTitle: document.title, applied: {}, extra: { title: null, payload: null, answer: null } };
   T.apply = function(p) {
     var applied = 0;
     var skipped = 0;
@@ -1481,7 +1634,17 @@ class PageTranslator(
       // silently dropped.
       T.extra.title = p.title;
     }
-    return JSON.stringify({applied: applied, skipped: skipped});
+    // The answer is STORED, not returned (SEN-384): only
+    // its length crosses the bridge here, and the app pulls
+    // the string itself in bounded slices (BridgeChunks),
+    // so a replaced JSON.stringify cannot make the bridge
+    // materialize an unbounded string in the app process.
+    // The length is read through typeof off the local
+    // variable, like the extraction payload's (review
+    // round 1 of v0.46.0).
+    var answerStr = JSON.stringify({applied: applied, skipped: skipped});
+    T.extra.answer = answerStr;
+    return (typeof answerStr === 'string') ? answerStr.length : -1;
   };
   T.restore = function() {
     for (var i = 0; i < T.orig.length && i < T.nodes.length; i++) {
@@ -1498,11 +1661,19 @@ class PageTranslator(
     }
     return 'restored';
   };
-  Object.freeze(T.orig);
-  Object.freeze(T.nodes);
-  Object.freeze(T);
-  Object.defineProperty(window, '__PLT_STATE_KEY__', { value: T, writable: true, configurable: true, enumerable: false });
-  return JSON.stringify({
+  // The payload is STORED, not returned (SEN-384): only
+  // its length crosses the bridge here, checked against
+  // the cap before the app pulls the string in bounded
+  // slices (BridgeChunks). Returning it whole would let a
+  // page that replaced JSON.stringify hand the bridge a
+  // string of any length, materialized in the app process
+  // before any length check could run. The length itself
+  // is read off the local variable through typeof: a
+  // replaced JSON.stringify can return a non-string (an
+  // object carrying a huge "length" string), and only a
+  // genuine string's length — a primitive no page code can
+  // replace — may cross (review round 1 of v0.46.0).
+  var payloadStr = JSON.stringify({
     title: document.title,
     lang: (document.documentElement.getAttribute('lang') || ''),
     origin: location.origin,
@@ -1510,6 +1681,12 @@ class PageTranslator(
     texts: texts,
     groups: nodeGroups
   });
+  T.extra.payload = payloadStr;
+  Object.freeze(T.orig);
+  Object.freeze(T.nodes);
+  Object.freeze(T);
+  Object.defineProperty(window, '__PLT_STATE_KEY__', { value: T, writable: true, configurable: true, enumerable: false });
+  return (typeof payloadStr === 'string') ? payloadStr.length : -1;
 })()
 """.replace("__PLT_STATE_KEY__", key)
     }

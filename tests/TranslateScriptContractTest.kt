@@ -74,6 +74,43 @@ fun main() {
         "script=$scriptCap plan=${TranslatePlan.MAX_ITEM_CHARS}"
     )
 
+    // Bridge-return discipline (SEN-384, v0.46.0): every
+    // value a script hands back across evaluateJavascript is
+    // verified IN the page — typeof plus a primitive
+    // string's length, which page code cannot replace —
+    // before it can be materialized in the app process.
+    // These checks pin the SHAPES so a refactor cannot
+    // quietly drop a verification (round 1 fixed the lengths
+    // and the slices; round 2 found the apply wrapper still
+    // returning T.apply's value bare). Shape, not behavior:
+    // a matching string sitting in dead code would pass, so
+    // the behavior itself is covered by the Kotlin-side caps
+    // and the on-device checks, not by this contract.
+    check(
+        "extract returns only a typeof-verified length",
+        script.contains(
+            "return (typeof payloadStr === 'string') ? payloadStr.length : -1;"
+        )
+    )
+    check(
+        "apply stores its answer and returns a typeof-verified length",
+        source.contains(
+            "return (typeof answerStr === 'string') ? answerStr.length : -1;"
+        )
+    )
+    check(
+        "apply wrapper validates the apply's return before it crosses",
+        source.contains("return (typeof r==='number') ? r : 'mismatch';")
+    )
+    check(
+        "pull slice is typeof- and length-verified in the page",
+        source.contains("return (typeof c==='string'&&c.length===e-")
+    )
+    check(
+        "pull slice end avoids splitting a surrogate pair",
+        source.contains("if(ch>=0xD800&&ch<=0xDBFF)e--;")
+    )
+
     println("TranslateScriptContractTest: $checks checks, $failures failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
