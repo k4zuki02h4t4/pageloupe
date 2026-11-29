@@ -79,8 +79,9 @@ android {
     // AGP otherwise embeds an encrypted inventory of the
     // dependency set into the APK signing block (a Play SDK-index
     // feature). PageLoupe is not distributed through Play and its
-    // dependency set is already public in docs/dependencies.md,
-    // so the embedded copy is pure surface: leave it out.
+    // dependency set is already public in
+    // app/dependency-closure.txt, so the embedded copy is pure
+    // surface: leave it out.
     dependenciesInfo {
         includeInApk = false
         includeInBundle = false
