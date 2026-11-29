@@ -96,8 +96,96 @@ class FilterListParser(private val psl: PublicSuffixList) {
         val pageExceptionKeys: Map<String, String> = emptyMap(),
     )
 
-    /** Conditional-section state for !#if handling. */
-    private class Section(val active: Boolean, val interpretable: Boolean)
+    /**
+     * Tracks !#if / !#else / !#endif nesting over one
+     * text stream, evaluating conditions with
+     * [evalCondition]. The parser and the include
+     * resolver share this single machine so their
+     * notion of which sections are active can never
+     * drift apart (review round 1, SEN-4 / SEC-4).
+     */
+    internal class SectionTracker {
+        private class Section(
+            val active: Boolean,
+            val interpretable: Boolean,
+        )
+
+        private val stack = ArrayDeque<Section>()
+
+        /** Open sections that are NOT active. Kept as a
+         * count so [active] is O(1): the parser asks on
+         * every content line, and a scan per line makes
+         * deeply nested input quadratic (review round 2,
+         * PER-9). */
+        private var inactiveCount = 0
+
+        /** True when every open section is active. */
+        val active: Boolean get() = inactiveCount == 0
+
+        /** Open sections right now. */
+        val depth: Int get() = stack.size
+
+        private fun push(section: Section) {
+            if (!section.active) inactiveCount++
+            stack.addLast(section)
+        }
+
+        private fun pop(): Section? {
+            val top = stack.removeLastOrNull() ?: return null
+            if (!top.active) inactiveCount--
+            return top
+        }
+
+        /** Set when a !#else / !#endif arrived with no
+         * open section. The parser treats that as a
+         * no-op; the include resolver fails an included
+         * file over it, because in the merged text the
+         * stray directive would pop a PARENT section. */
+        var underflowed: Boolean = false
+            private set
+
+        /**
+         * Feeds one trimmed line. Returns true when the
+         * line was a section directive and has been
+         * consumed into the stack.
+         */
+        fun accept(line: String): Boolean = when {
+            line.startsWith("!#if") -> {
+                val value = evalCondition(
+                    line.removePrefix("!#if").trim(),
+                )
+                push(
+                    Section(
+                        active = value == true,
+                        interpretable = value != null,
+                    ),
+                )
+                true
+            }
+            line.startsWith("!#else") -> {
+                val top = pop()
+                if (top == null) {
+                    underflowed = true
+                } else {
+                    push(
+                        Section(
+                            active = !top.active &&
+                                top.interpretable,
+                            interpretable = top.interpretable,
+                        ),
+                    )
+                }
+                true
+            }
+            line.startsWith("!#endif") -> {
+                if (pop() == null) {
+                    underflowed = true
+                }
+                true
+            }
+            else -> false
+        }
+    }
 
     fun parse(
         text: String,
@@ -120,7 +208,7 @@ class FilterListParser(private val psl: PublicSuffixList) {
         val cosmeticHosts = HashSet<String>()
         var expiresDays: Int? = null
         var title: String? = null
-        val sections = ArrayDeque<Section>()
+        val sections = SectionTracker()
 
         // Hard input caps, enforced WHILE parsing (review
         // SEN-3 / PER-2): the fetcher's byte cap alone leaves
@@ -166,7 +254,7 @@ class FilterListParser(private val psl: PublicSuffixList) {
                 handleDirective(line, sections, stats)
                 continue
             }
-            if (sections.any { !it.active }) {
+            if (!sections.active) {
                 stats.droppedConditional++
                 continue
             }
@@ -225,123 +313,13 @@ class FilterListParser(private val psl: PublicSuffixList) {
 
     private fun handleDirective(
         line: String,
-        sections: ArrayDeque<Section>,
+        sections: SectionTracker,
         stats: Stats,
     ) {
         when {
             line.startsWith("!#include") -> stats.droppedInclude++
-            line.startsWith("!#if") -> {
-                val condition = line.removePrefix("!#if").trim()
-                val value = evalCondition(condition)
-                sections.addLast(
-                    Section(
-                        active = value == true,
-                        interpretable = value != null,
-                    ),
-                )
-            }
-            line.startsWith("!#else") -> {
-                val top = sections.removeLastOrNull() ?: return
-                sections.addLast(
-                    Section(
-                        active = !top.active && top.interpretable,
-                        interpretable = top.interpretable,
-                    ),
-                )
-            }
-            line.startsWith("!#endif") -> sections.removeLastOrNull()
+            sections.accept(line) -> Unit
             else -> stats.comments++
-        }
-    }
-
-    /**
-     * Evaluates a !#if condition over the small environment
-     * this app can state truthfully. Returns null when the
-     * condition names anything unknown: the section is then
-     * dropped whole (spec section 3.4) rather than guessed at.
-     * Grammar: identifiers, !, &&, ||, parentheses.
-     */
-    private fun evalCondition(condition: String): Boolean? {
-        val tokens = ArrayList<String>()
-        var i = 0
-        while (i < condition.length) {
-            val c = condition[i]
-            when {
-                c.isWhitespace() -> i++
-                condition.startsWith("&&", i) -> { tokens.add("&&"); i += 2 }
-                condition.startsWith("||", i) -> { tokens.add("||"); i += 2 }
-                c == '!' || c == '(' || c == ')' -> { tokens.add(c.toString()); i++ }
-                c.isLetterOrDigit() || c == '_' || c == '-' || c == '.' -> {
-                    var j = i
-                    while (j < condition.length &&
-                        (condition[j].isLetterOrDigit() || condition[j] == '_' ||
-                            condition[j] == '-' || condition[j] == '.')
-                    ) {
-                        j++
-                    }
-                    tokens.add(condition.substring(i, j))
-                    i = j
-                }
-                else -> return null
-            }
-        }
-        if (tokens.isEmpty()) return null
-        val parser = ConditionParser(tokens)
-        val result = parser.parseOr() ?: return null
-        return if (parser.atEnd()) result else null
-    }
-
-    /** Recursive-descent evaluator for !#if conditions (a
-     * class because the grammar's functions are mutually
-     * recursive). Null from any level means "uninterpretable"
-     * and drops the whole section. */
-    private class ConditionParser(private val tokens: List<String>) {
-        private var pos = 0
-
-        fun atEnd(): Boolean = pos == tokens.size
-
-        private fun peek(): String? = tokens.getOrNull(pos)
-
-        fun parseOr(): Boolean? {
-            var v = parseAnd() ?: return null
-            while (peek() == "||") {
-                pos++
-                val r = parseAnd() ?: return null
-                v = v || r
-            }
-            return v
-        }
-
-        private fun parseAnd(): Boolean? {
-            var v = parsePrimary() ?: return null
-            while (peek() == "&&") {
-                pos++
-                val r = parsePrimary() ?: return null
-                v = v && r
-            }
-            return v
-        }
-
-        private fun parsePrimary(): Boolean? {
-            return when (val t = peek()) {
-                "(" -> {
-                    pos++
-                    val v = parseOr() ?: return null
-                    if (peek() != ")") return null
-                    pos++
-                    v
-                }
-                "!" -> {
-                    pos++
-                    val v = parsePrimary() ?: return null
-                    !v
-                }
-                null, "&&", "||", ")" -> null
-                else -> {
-                    pos++
-                    ENV[t] ?: return null
-                }
-            }
         }
     }
 
@@ -1020,17 +998,121 @@ class FilterListParser(private val psl: PublicSuffixList) {
     }
 
     companion object {
+
+        /**
+         * Evaluates a !#if condition over the small environment
+         * this app can state truthfully. Returns null when the
+         * condition names anything unknown: the section is then
+         * dropped whole (spec section 3.4) rather than guessed at.
+         * Grammar: identifiers, !, &&, ||, parentheses.
+         * Conditions longer than [MAX_CONDITION_LENGTH] are
+         * uninterpretable by fiat: the recursive evaluator's
+         * depth grows with the input, and a hostile line of
+         * nested negations must not be able to exhaust the
+         * stack (review round 1, SEC-3). No real list comes
+         * anywhere near the cap.
+         */
+        internal fun evalCondition(condition: String): Boolean? {
+            if (condition.length > MAX_CONDITION_LENGTH) return null
+            val tokens = ArrayList<String>()
+            var i = 0
+            while (i < condition.length) {
+                val c = condition[i]
+                when {
+                    c.isWhitespace() -> i++
+                    condition.startsWith("&&", i) -> { tokens.add("&&"); i += 2 }
+                    condition.startsWith("||", i) -> { tokens.add("||"); i += 2 }
+                    c == '!' || c == '(' || c == ')' -> { tokens.add(c.toString()); i++ }
+                    c.isLetterOrDigit() || c == '_' || c == '-' || c == '.' -> {
+                        var j = i
+                        while (j < condition.length &&
+                            (condition[j].isLetterOrDigit() || condition[j] == '_' ||
+                                condition[j] == '-' || condition[j] == '.')
+                        ) {
+                            j++
+                        }
+                        tokens.add(condition.substring(i, j))
+                        i = j
+                    }
+                    else -> return null
+                }
+            }
+            if (tokens.isEmpty()) return null
+            val parser = ConditionParser(tokens)
+            val result = parser.parseOr() ?: return null
+            return if (parser.atEnd()) result else null
+        }
+
+        /** Recursive-descent evaluator for !#if conditions (a
+         * class because the grammar's functions are mutually
+         * recursive). Null from any level means "uninterpretable"
+         * and drops the whole section. */
+        private class ConditionParser(private val tokens: List<String>) {
+            private var pos = 0
+
+            fun atEnd(): Boolean = pos == tokens.size
+
+            private fun peek(): String? = tokens.getOrNull(pos)
+
+            fun parseOr(): Boolean? {
+                var v = parseAnd() ?: return null
+                while (peek() == "||") {
+                    pos++
+                    val r = parseAnd() ?: return null
+                    v = v || r
+                }
+                return v
+            }
+
+            private fun parseAnd(): Boolean? {
+                var v = parsePrimary() ?: return null
+                while (peek() == "&&") {
+                    pos++
+                    val r = parsePrimary() ?: return null
+                    v = v && r
+                }
+                return v
+            }
+
+            private fun parsePrimary(): Boolean? {
+                return when (val t = peek()) {
+                    "(" -> {
+                        pos++
+                        val v = parseOr() ?: return null
+                        if (peek() != ")") return null
+                        pos++
+                        v
+                    }
+                    "!" -> {
+                        pos++
+                        val v = parsePrimary() ?: return null
+                        !v
+                    }
+                    null, "&&", "||", ")" -> null
+                    else -> {
+                        pos++
+                        ENV[t] ?: return null
+                    }
+                }
+            }
+        }
         /** One line longer than this is dropped singly: a
          * legitimate rule (pattern cap 512, bounded option
-         * values) never approaches it. */
-        private const val MAX_LINE_LENGTH = 16_384
+         * values) never approaches it. Internal so the
+         * include resolver can mirror the parser exactly:
+         * an overlong line is never a directive. */
+        internal const val MAX_LINE_LENGTH = 16_384
+
+        /** !#if conditions longer than this are
+         * uninterpretable (see evalCondition). */
+        private const val MAX_CONDITION_LENGTH = 256
 
         /** Total lines per list; beyond it the list is
          * overflowed (rejected whole). */
         private const val MAX_LINES = 2_000_000
 
-        /** Rules materialized per list: the compiler's global
-         * cap, so a single list past it can never be adopted. */
+        /** Rules materialized from ONE list; a list past it
+         * is rejected whole rather than adopted truncated. */
         private const val MAX_RULES_PER_LIST = 300_000
 
         private const val MAX_OPTION_SPLIT_ATTEMPTS = 8

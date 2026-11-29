@@ -43,6 +43,24 @@ object AdBlockStore {
         var status: ListStatus = ListStatus.NEVER_FETCHED,
         var takenRules: Int = 0,
         var title: String? = null,
+        /** The list's root file carries active !#include
+         * directives (recorded from the fetched root text
+         * at each successful fetch). Such lists are always
+         * fetched WITHOUT conditional requests: a 304 on
+         * the root cannot vouch for the include targets
+         * (spec section 3.4; review round 1, SEN-1). */
+        var hasIncludes: Boolean = false,
+        /** Whether [hasIncludes] has ever been recorded.
+         * Meta written before the field existed has no
+         * JSON key for it, which reads back as "unknown",
+         * NOT as false: an unknown list gets one
+         * unconditional fetch (or a one-time scan of its
+         * stored root on a 304) so the fact is established
+         * from the real root text (review round 2,
+         * SEN-R2-1). The key is written only once known,
+         * so a list that was merely carried through a meta
+         * write stays unknown. */
+        var hasIncludesKnown: Boolean = false,
     )
 
     class Meta(
@@ -96,6 +114,15 @@ object AdBlockStore {
      * flow's cheap path asks this for every list. */
     fun hasRaw(ctx: Context, listId: String): Boolean =
         rawFile(ctx, listId).isFile
+
+    /** Byte length of the stored text, without reading it:
+     * the update flow compares it against a fresh body
+     * before paying for a full read (review round 2,
+     * PER-10). */
+    fun rawLength(ctx: Context, listId: String): Long? {
+        val f = rawFile(ctx, listId)
+        return if (f.isFile) f.length() else null
+    }
 
     fun hasCompiled(ctx: Context): Boolean = compiledFile(ctx).isFile
 
@@ -209,27 +236,8 @@ object AdBlockStore {
             )
             val lists = root.optJSONObject("lists") ?: return meta
             for (id in lists.keys()) {
-                val o = lists.getJSONObject(id)
-                meta.lists[id] = ListMeta(
-                    id = id,
-                    etag = o.optString("etag").ifEmpty { null },
-                    lastModified = o.optString("lastModified").ifEmpty { null },
-                    lastCheckEpochMs = o.optLong("lastCheck", 0),
-                    lastSuccessEpochMs = o.optLong("lastSuccess", 0),
-                    lastFailureEpochMs = o.optLong("lastFailure", 0),
-                    expiresDays = if (o.has("expiresDays")) {
-                        o.optInt("expiresDays")
-                    } else {
-                        null
-                    },
-                    status = try {
-                        ListStatus.valueOf(o.optString("status"))
-                    } catch (e: Exception) {
-                        ListStatus.NEVER_FETCHED
-                    },
-                    takenRules = o.optInt("takenRules", 0),
-                    title = o.optString("title").ifEmpty { null },
-                )
+                meta.lists[id] =
+                    listMetaFromJson(id, lists.getJSONObject(id))
             }
             meta
         } catch (e: Exception) {
@@ -251,19 +259,56 @@ object AdBlockStore {
         root.put("droppedTooBroad", meta.droppedTooBroad)
         val lists = JSONObject()
         for ((id, m) in meta.lists) {
-            val o = JSONObject()
-            o.put("etag", m.etag ?: "")
-            o.put("lastModified", m.lastModified ?: "")
-            o.put("lastCheck", m.lastCheckEpochMs)
-            o.put("lastSuccess", m.lastSuccessEpochMs)
-            o.put("lastFailure", m.lastFailureEpochMs)
-            if (m.expiresDays != null) o.put("expiresDays", m.expiresDays)
-            o.put("status", m.status.name)
-            o.put("takenRules", m.takenRules)
-            o.put("title", m.title ?: "")
-            lists.put(id, o)
+            lists.put(id, listMetaToJson(m))
         }
         root.put("lists", lists)
         AtomicFileWrite.write(metaFile(ctx)) { it.write(root.toString()) }
     }
+
+    /** One list's meta as JSON. The hasIncludes key is
+     * written ONLY once the fact is known, so pre-field
+     * meta (and entries never actually established) keep
+     * reading back as unknown. Internal for the store's
+     * unit tests. */
+    internal fun listMetaToJson(m: ListMeta): JSONObject {
+        val o = JSONObject()
+        o.put("etag", m.etag ?: "")
+        o.put("lastModified", m.lastModified ?: "")
+        o.put("lastCheck", m.lastCheckEpochMs)
+        o.put("lastSuccess", m.lastSuccessEpochMs)
+        o.put("lastFailure", m.lastFailureEpochMs)
+        if (m.expiresDays != null) o.put("expiresDays", m.expiresDays)
+        o.put("status", m.status.name)
+        o.put("takenRules", m.takenRules)
+        o.put("title", m.title ?: "")
+        if (m.hasIncludesKnown) o.put("hasIncludes", m.hasIncludes)
+        return o
+    }
+
+    /** Inverse of [listMetaToJson]. A missing hasIncludes
+     * key means the fact was never recorded: unknown, not
+     * false (review round 2, SEN-R2-1). */
+    internal fun listMetaFromJson(id: String, o: JSONObject): ListMeta =
+        ListMeta(
+            id = id,
+            etag = o.optString("etag").ifEmpty { null },
+            lastModified = o.optString("lastModified").ifEmpty { null },
+            lastCheckEpochMs = o.optLong("lastCheck", 0),
+            lastSuccessEpochMs = o.optLong("lastSuccess", 0),
+            lastFailureEpochMs = o.optLong("lastFailure", 0),
+            expiresDays = if (o.has("expiresDays")) {
+                o.optInt("expiresDays")
+            } else {
+                null
+            },
+            status = try {
+                ListStatus.valueOf(o.optString("status"))
+            } catch (e: Exception) {
+                ListStatus.NEVER_FETCHED
+            },
+            takenRules = o.optInt("takenRules", 0),
+            title = o.optString("title").ifEmpty { null },
+            hasIncludes = o.optBoolean("hasIncludes", false),
+            hasIncludesKnown = o.has("hasIncludes"),
+        )
 }

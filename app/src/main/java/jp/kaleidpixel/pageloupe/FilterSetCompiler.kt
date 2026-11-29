@@ -34,8 +34,14 @@ object FilterSetCompiler {
         val removedByBadfilter: Int,
     )
 
-    const val MAX_TOTAL_RULES = 300_000
-    const val MAX_COMPILED_BYTES = 32 * 1024 * 1024
+    /** Sized so the WHOLE catalog fits with headroom (spec
+     * sections 2.2 / 3.1): the 2026-11-29 measurement of all
+     * catalog lists merged was ~424k effective rules and
+     * ~12.8 MB serialized (~70 MB by this estimate). The
+     * caps remain a safety valve for runaway growth and
+     * user lists, not a limit the catalog itself can hit. */
+    const val MAX_TOTAL_RULES = 600_000
+    const val MAX_COMPILED_BYTES = 96 * 1024 * 1024
     const val MAX_PER_TOKEN = 256
     const val MAX_UNINDEXED = 500
 
@@ -425,6 +431,15 @@ object FilterSetCompiler {
         overlap: Int,
     ): Boolean {
         if (previousCount == null) return true
+        // A zero-rule baseline has nothing to protect: the
+        // stored version contributes nothing, and refusing
+        // here would pin the list at zero forever (its
+        // stored hash set is empty, so every real update
+        // reads as an infinite surge). This is the state
+        // shell lists (include-based, engine-gated) were
+        // stored in before they could resolve (review
+        // round 1, PER-1).
+        if (previousCount == 0) return true
         if (newCount == 0) return false
         if (newCount < previousCount / 2) return false
         if (newCount > previousCount * 2) return false

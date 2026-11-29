@@ -2,9 +2,11 @@ package tests
 
 import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.Compile
 import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.Fetch
+import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.MigrationAction
 import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.Status
 import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.Version
 import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.decide
+import jp.kaleidpixel.pageloupe.AdBlockUpdatePlan.migrationOnNotModified
 
 // JVM tests for the update planner (adblock-spec.md sections
 // 3.4 / 4.2; review SEN-19 / SEN-25): the per-list transition
@@ -153,6 +155,26 @@ fun main() {
         check("a recompile can reject the stored version too",
             !o.persistFetched && o.inForce == Version.NONE &&
                 o.status == Status.REJECTED_SENTINEL && o.failure)
+    }
+
+    // -- hasIncludes migration (round 2/3) -------------------
+    run {
+        check("migration: scanned shell settles and refetches",
+            migrationOnNotModified(
+                hasStored = true, storedHasActiveInclude = true,
+            ) == MigrationAction.SETTLE_AND_REFETCH)
+        check("migration: scanned plain list settles as no-includes",
+            migrationOnNotModified(
+                hasStored = true, storedHasActiveInclude = false,
+            ) == MigrationAction.SETTLE_NO_REFETCH)
+        check("migration: unreadable stored text settles nothing",
+            migrationOnNotModified(
+                hasStored = true, storedHasActiveInclude = null,
+            ) == MigrationAction.NONE)
+        check("migration: nothing stored settles as no-includes",
+            migrationOnNotModified(
+                hasStored = false, storedHasActiveInclude = null,
+            ) == MigrationAction.SETTLE_NO_REFETCH)
     }
 
     if (failures > 0) {

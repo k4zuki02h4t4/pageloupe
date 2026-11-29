@@ -59,7 +59,8 @@ object AdBlockFetcher {
         aborted: () -> Boolean = { false },
         onBytes: (Int) -> Unit = {},
     ): Result {
-        val deadline = System.currentTimeMillis() + OVERALL_DEADLINE_MS
+        val deadline =
+            System.nanoTime() + OVERALL_DEADLINE_MS * 1_000_000L
         var current = url
         var redirects = 0
         while (true) {
@@ -151,7 +152,7 @@ object AdBlockFetcher {
 
     private fun readCapped(
         stream: InputStream,
-        deadlineMs: Long,
+        deadlineNanos: Long,
         aborted: () -> Boolean,
         onBytes: (Int) -> Unit,
     ): ByteArray {
@@ -160,7 +161,7 @@ object AdBlockFetcher {
         var total = 0
         while (true) {
             if (aborted()) throw FetchException("fetch aborted")
-            if (System.currentTimeMillis() > deadlineMs) {
+            if (System.nanoTime() - deadlineNanos > 0) {
                 throw FetchException("fetch exceeded its time budget")
             }
             val read = stream.read(buffer)

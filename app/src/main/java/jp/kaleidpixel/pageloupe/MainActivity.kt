@@ -6266,9 +6266,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         container.addView(bar)
 
         var failedState = false
+        // The consent text names every distributor (the
+        // whole catalog since v0.47.0); on a small or
+        // landscape screen it must scroll rather than push
+        // the buttons off (review round 1, SEN-7).
+        val scroll = android.widget.ScrollView(this)
+        scroll.addView(container)
         val dialog = AlertDialog.Builder(this)
             .setTitle("広告ブロック")
-            .setView(container)
+            .setView(scroll)
             .setPositiveButton("同意する", null)
             .setNegativeButton("キャンセル", null)
             .create()

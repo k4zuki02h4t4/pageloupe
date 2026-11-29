@@ -51,6 +51,43 @@ object AdBlockUpdatePlan {
 
     enum class Version { FETCHED, STORED, NONE }
 
+    /** What the hasIncludes migration should do after a
+     * 304 for a list whose fact was never recorded (review
+     * round 2, SEN-R2-1; round 3, SEN-R3-4). */
+    enum class MigrationAction {
+        /** Settle the fact as "carries active includes" and
+         * refetch without validators right away. */
+        SETTLE_AND_REFETCH,
+
+        /** Settle the fact as "no active includes". */
+        SETTLE_NO_REFETCH,
+
+        /** Settle nothing: the evidence was inconclusive
+         * (a stored file exists but could not be read), so
+         * the fact stays unknown for the next check. */
+        NONE,
+    }
+
+    /**
+     * The migration decision for one 304, from whether a
+     * stored text exists and what a scan of it found
+     * ([storedHasActiveInclude] is null when the text
+     * could not be read). A fact is settled only on actual
+     * evidence: a text that was read, or the absence of
+     * any stored text (nothing exists to migrate).
+     */
+    fun migrationOnNotModified(
+        hasStored: Boolean,
+        storedHasActiveInclude: Boolean?,
+    ): MigrationAction = when {
+        storedHasActiveInclude == true ->
+            MigrationAction.SETTLE_AND_REFETCH
+        storedHasActiveInclude == false ->
+            MigrationAction.SETTLE_NO_REFETCH
+        !hasStored -> MigrationAction.SETTLE_NO_REFETCH
+        else -> MigrationAction.NONE
+    }
+
     class Outcome(
         /** Persist the fetched version (text, key hashes,
          * validators) as the stored version. */

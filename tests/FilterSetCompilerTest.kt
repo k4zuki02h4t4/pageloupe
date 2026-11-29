@@ -285,6 +285,14 @@ fun main() {
             !FilterSetCompiler.updateAcceptableCounts(100, 150, 60))
         check("counts guard: empty rejected",
             !FilterSetCompiler.updateAcceptableCounts(100, 0, 0))
+        // A zero-rule baseline (a shell list stored before
+        // it could resolve) must not pin the list at zero:
+        // every real update reads as an infinite surge
+        // against an empty hash set (round 1, PER-1).
+        check("counts guard: zero baseline accepts a real update",
+            FilterSetCompiler.updateAcceptableCounts(0, 500, 0))
+        check("counts guard: zero baseline accepts zero",
+            FilterSetCompiler.updateAcceptableCounts(0, 0, 0))
     }
     run {
         // An overflowed parse is rejected whole as CAP.

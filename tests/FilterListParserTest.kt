@@ -366,6 +366,18 @@ fun main() {
         check("include not followed", r.stats.droppedInclude == 1)
     }
     run {
+        // A condition past the length cap is uninterpretable
+        // (and can no longer exhaust the evaluator's stack
+        // with nested negations; round 1, SEC-3).
+        val text = "!#if " + "!".repeat(300) +
+            "env_mobile\n||m.example.com^\n!#endif\n"
+        val r = parse(text)
+        check(
+            "overlong condition drops the section",
+            r.rules.isEmpty() && r.stats.droppedConditional == 1,
+        )
+    }
+    run {
         val r = parse("! Title: My List\n! Expires: 4 days\n")
         check("title parsed", r.title == "My List")
         check("expires in days", r.expiresDays == 4)

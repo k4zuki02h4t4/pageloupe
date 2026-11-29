@@ -1,20 +1,17 @@
 package jp.kaleidpixel.pageloupe
 
-import java.util.Locale
-
 /**
  * The filter lists the app knows about (spec adblock-spec.md
  * section 3). The catalog in code is the single source of
  * truth for list URLs; docs/dependencies.md records the
  * adoption decisions. URLs were checked against primary
  * sources (uBlock Origin's assets.json, the lists' own
- * headers) on 2026-11-29. License labels: EasyList,
- * EasyPrivacy and the AdGuard entries were verified against
- * the licenses their distributors publish (2026-11-29);
- * for Peter Lowe's list only the distributor's published
- * reuse permission was verified. The remaining labels are
- * as researched when the catalog was built and are
- * recorded as unverified in docs/dependencies.md.
+ * headers) on 2026-11-29. License labels were verified
+ * against the lists' own headers in the full-catalog
+ * audit of 2026-11-29 (every entry fetched and parsed;
+ * the labels below are what the lists themselves state).
+ * Lists whose terms carry a non-commercial (NC) condition
+ * are not catalogued (owner decision 2026-11-29).
  * EasyList and EasyPrivacy are dual-licensed
  * (GPL-3.0-or-later / CC BY-SA 3.0); their labels show the
  * GPL side by the owner's decision of 2026-11-29, recorded
@@ -49,9 +46,10 @@ object AdBlockCatalog {
     const val ID_PETER_LOWE = "peter-lowe"
     const val ID_ADGUARD_JAPANESE = "adguard-japanese"
 
-    /** The world-wide defaults, in merge order. The regional
-     * default for the device's language is appended by
-     * [defaultSet]. */
+    /** The worldwide trio, heading the merge order (their
+     * exceptions win ties inside one priority step). Not
+     * "the default set": since the owner's 2026-11-29
+     * decision, [defaultSet] is the whole catalog. */
     val DEFAULTS: List<Entry> = listOf(
         Entry(
             ID_EASYLIST, "EasyList",
@@ -103,9 +101,13 @@ object AdBlockCatalog {
             "GPL-3.0", Group.REGION, listOf("zh"),
         ),
         Entry(
-            "korean-list", "Korean filters (filteringdev)",
-            "https://cdn.jsdelivr.net/npm/@filteringdev/filterslists-ko@latest/dist/filterslist-uBlockOrigin-classic.txt",
-            "GPL-3.0", Group.REGION, listOf("ko"),
+            // The EasyList project's KoreanList: the
+            // filteringdev list formerly here gates its
+            // whole body behind !#if ext_ublock and parses
+            // to zero rules in this app (2026-11-29 audit).
+            "korean-list", "KoreanList",
+            "https://easylist-downloads.adblockplus.org/koreanlist.txt",
+            "GPL-3.0 以降", Group.REGION, listOf("ko"),
         ),
         Entry(
             "adguard-spanish", "AdGuard Spanish/Portuguese",
@@ -128,14 +130,9 @@ object AdBlockCatalog {
             "CC BY-SA 3.0", Group.REGION, listOf("it"),
         ),
         Entry(
-            "polish-filters", "Polskie Filtry (Polish)",
-            "https://raw.githubusercontent.com/MajkiIT/polish-ads-filter/master/polish-adblock-filters/adblock.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("pl"),
-        ),
-        Entry(
             "easylist-czech-slovak", "EasyList Czech and Slovak",
             "https://raw.githubusercontent.com/tomasko126/easylistczechandslovak/master/filters.txt",
-            "GPL-3.0", Group.REGION, listOf("cs", "sk"),
+            "CC BY-SA 4.0", Group.REGION, listOf("cs", "sk"),
         ),
         Entry(
             "indianlist", "IndianList",
@@ -171,12 +168,12 @@ object AdBlockCatalog {
         Entry(
             "finnish-list", "Adblock List for Finland",
             "https://raw.githubusercontent.com/finnish-easylist-addition/finnish-easylist-addition/gh-pages/Finland_adb.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("fi"),
+            "Unlicense", Group.REGION, listOf("fi"),
         ),
         Entry(
             "abpvn", "ABPVN List (Vietnamese)",
             "https://raw.githubusercontent.com/abpvn/abpvn/master/filter/abpvn_ublock.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("vi"),
+            "GPL-3.0", Group.REGION, listOf("vi"),
         ),
         Entry(
             "abpindo", "ABPindo (Indonesian/Malay)",
@@ -201,17 +198,17 @@ object AdBlockCatalog {
         Entry(
             "latvian-list", "Latvian List",
             "https://raw.githubusercontent.com/Latvian-List/adblock-latvian/master/lists/latvian-list.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("lv"),
+            "CC BY-SA 4.0", Group.REGION, listOf("lv"),
         ),
         Entry(
             "estonian-list", "Estonian filters",
             "https://ubo-et.lepik.io/list.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("et"),
+            "CC0 1.0", Group.REGION, listOf("et"),
         ),
         Entry(
             "greek-filters", "Greek AdBlock Filter",
             "https://www.void.gr/kargig/void-gr-filters.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("el"),
+            "CC BY-SA 4.0", Group.REGION, listOf("el"),
         ),
         Entry(
             "serbo-croatian", "Dandelion Sprout's Serbo-Croatian filters",
@@ -221,7 +218,7 @@ object AdBlockCatalog {
         Entry(
             "hufilter", "hufilter (Hungarian)",
             "https://cdn.jsdelivr.net/gh/hufilter/hufilter@gh-pages/hufilter-ublock.txt",
-            "GPL-3.0", Group.REGION, listOf("hu"),
+            "CC BY 4.0", Group.REGION, listOf("hu"),
         ),
         Entry(
             "icelandic-list", "Icelandic ABP List",
@@ -236,12 +233,7 @@ object AdBlockCatalog {
         Entry(
             "slovenian-list", "Slovenian List",
             "https://raw.githubusercontent.com/betterwebleon/slovenian-list/master/filters.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("sl"),
-        ),
-        Entry(
-            "albanian-list", "Adblock List for Albania",
-            "https://raw.githubusercontent.com/AnXh3L0/blocklist/master/albanian-easylist-addition/Albania.txt",
-            "CC BY-SA 3.0", Group.REGION, listOf("sq"),
+            "Unlicense", Group.REGION, listOf("sl"),
         ),
     )
 
@@ -254,7 +246,7 @@ object AdBlockCatalog {
         Entry(
             "fanboy-social", "Fanboy's Social Blocking List",
             "https://easylist.to/easylist/fanboy-social.txt",
-            "CC BY-SA 3.0", Group.EXTRA,
+            "CC BY 3.0", Group.EXTRA,
         ),
         Entry(
             "hagezi-light", "HaGeZi Multi LIGHT",
@@ -272,28 +264,12 @@ object AdBlockCatalog {
 
     fun byId(id: String): Entry? = ALL.firstOrNull { it.id == id }
 
-    /**
-     * The regional list for a first language (spec section
-     * 3.1): the first catalog region whose language set
-     * contains it. English and unknown languages get none --
-     * the world-wide defaults already cover them.
-     */
-    fun regionalForLanguage(language: String): Entry? {
-        val lang = language.lowercase(Locale.ROOT)
-            .substringBefore('-').substringBefore('_')
-        if (lang.isEmpty()) return null
-        return REGIONS.firstOrNull { lang in it.languages }
-    }
-
     /** The set enabled the first time the user turns blocking
-     * on: the world-wide defaults plus the device's regional
-     * list, when one exists. */
-    fun defaultSet(firstLanguage: String): List<Entry> {
-        val regional = regionalForLanguage(firstLanguage)
-        return if (regional == null) {
-            DEFAULTS
-        } else {
-            DEFAULTS + regional
-        }
-    }
+     * on: the WHOLE catalog (spec section 3.1, owner decision
+     * 2026-11-29). Every list the settings UI offers as
+     * turn-on-able is on from the start, and the merge caps
+     * are sized so all of them stay in force together.
+     * Applies only when no set has ever been stored; an
+     * existing user's stored selection is never rewritten. */
+    fun defaultSet(): List<Entry> = ALL
 }

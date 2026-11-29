@@ -1,7 +1,6 @@
 package jp.kaleidpixel.pageloupe
 
 import android.content.Context
-import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
 
@@ -570,18 +569,121 @@ object AdBlockEngine {
             reportProgress("取得中: ${list.name}", 0f)
             run.checkEpochMs = now
             try {
-                val result = AdBlockFetcher.fetch(
-                    list.url, listMeta.etag, listMeta.lastModified,
-                    network = network, aborted = cancelled,
-                ) { bytes ->
-                    // Fetch progress is byte-based; the
-                    // biggest lists are ~2MB.
+                // Fetch progress is byte-based; the biggest
+                // lists are ~2MB.
+                val onFetchBytes: (Int) -> Unit = { bytes ->
                     reportProgress(
                         "取得中: ${list.name}",
                         (bytes / 2_000_000f).coerceIn(0f, 0.5f),
                     )
                 }
-                if (result.text != null) {
+                // A list known to carry active includes is
+                // fetched WITHOUT validators: a 304 on the
+                // root cannot vouch for the include targets
+                // (spec section 3.4; review round 1, SEN-1).
+                var result = AdBlockFetcher.fetch(
+                    list.url,
+                    if (listMeta.hasIncludes) null else listMeta.etag,
+                    if (listMeta.hasIncludes) {
+                        null
+                    } else {
+                        listMeta.lastModified
+                    },
+                    network = network, aborted = cancelled,
+                    onBytes = onFetchBytes,
+                )
+                if (result.text == null && !listMeta.hasIncludesKnown) {
+                    // Migration (review round 2, SEN-R2-1):
+                    // meta written before hasIncludes existed
+                    // reads the fact as UNKNOWN, and a 304
+                    // alone can never establish it -- the
+                    // list would stay on its pre-include
+                    // stored version (for shell lists: zero
+                    // rules) until the root file happened to
+                    // change. The stored text of such a list
+                    // is still the unresolved root, so scan
+                    // it ONCE and settle the fact from what
+                    // the scan actually found (the decision
+                    // itself is the planner's pure
+                    // migrationOnNotModified; a stored file
+                    // that cannot be read settles nothing).
+                    val stored = AdBlockStore.readRaw(ctx, list.id)
+                    val storedHas = stored?.let {
+                        FilterIncludeResolver.containsActiveInclude(it)
+                    }
+                    when (
+                        AdBlockUpdatePlan.migrationOnNotModified(
+                            run.hasStored, storedHas,
+                        )
+                    ) {
+                        AdBlockUpdatePlan.MigrationAction
+                            .SETTLE_AND_REFETCH -> {
+                            listMeta.hasIncludes = true
+                            listMeta.hasIncludesKnown = true
+                            result = AdBlockFetcher.fetch(
+                                list.url, null, null,
+                                network = network,
+                                aborted = cancelled,
+                                onBytes = onFetchBytes,
+                            )
+                        }
+                        AdBlockUpdatePlan.MigrationAction
+                            .SETTLE_NO_REFETCH -> {
+                            listMeta.hasIncludes = false
+                            listMeta.hasIncludesKnown = true
+                        }
+                        AdBlockUpdatePlan.MigrationAction.NONE ->
+                            Unit
+                    }
+                }
+                // Includes are resolved BEFORE parse, guard
+                // and storage, so every later stage sees the
+                // one merged text (spec section 3.4). A
+                // resolution failure throws and lands in the
+                // same handling as a fetch failure. The
+                // hasIncludes fact is re-recorded from THIS
+                // root text on every successful fetch, in
+                // both directions.
+                val bodyText = result.text?.let { rootText ->
+                    listMeta.hasIncludes =
+                        FilterIncludeResolver.containsActiveInclude(
+                            rootText,
+                        )
+                    listMeta.hasIncludesKnown = true
+                    FilterIncludeResolver.resolve(
+                        list.url, rootText,
+                        fetchText = { target ->
+                            val inc = AdBlockFetcher.fetch(
+                                target, null, null,
+                                network = network,
+                                aborted = cancelled,
+                                onBytes = onFetchBytes,
+                            )
+                            inc.text
+                                ?: throw AdBlockFetcher.FetchException(
+                                    "include fetch failed",
+                                )
+                        },
+                    )
+                }
+                // A fetched body identical to the stored one
+                // (the everyday case for include lists, which
+                // always download in full) is a NOT_MODIFIED
+                // in every way that matters: no parse, no
+                // candidate, no recompile (review round 1,
+                // SEN-3). The fresh validators are still
+                // recorded below via the meta.
+                val unchanged = bodyText != null &&
+                    run.hasStored &&
+                    AdBlockStore.rawLength(ctx, list.id) ==
+                        FilterIncludeResolver.utf8Length(bodyText)
+                            .toLong() &&
+                    bodyText == AdBlockStore.readRaw(ctx, list.id)
+                if (unchanged) {
+                    listMeta.etag = result.etag
+                    listMeta.lastModified = result.lastModified
+                }
+                if (bodyText != null && !unchanged) {
                     run.fetch = AdBlockUpdatePlan.Fetch.FETCHED
                     listMeta.lastFailureEpochMs = 0
                     if (fetchedRuleTotal >
@@ -597,7 +699,7 @@ object AdBlockEngine {
                         return@forEachIndexed
                     }
                     reportProgress("解析中: ${list.name}", 0.5f)
-                    val parsed = parser.parse(result.text) { lines ->
+                    val parsed = parser.parse(bodyText) { lines ->
                         // Parse progress is line-based.
                         reportProgress(
                             "解析中: ${list.name}",
@@ -633,7 +735,7 @@ object AdBlockEngine {
                             )
                         if (acceptable) {
                             run.candidate = Candidate(
-                                text = result.text,
+                                text = bodyText,
                                 parsed = parsed,
                                 hashes = newHashes.toLongArray(),
                                 etag = result.etag,
@@ -991,14 +1093,13 @@ object AdBlockEngine {
      * The enabled lists in merge order (spec section 4.2):
      * catalog order (defaults, regions, extras) first, then
      * user lists in the order they were added. When the user
-     * has never chosen (no stored set), the default set for
-     * the device's first language is what the first enable
-     * will seed.
+     * has never chosen (no stored set), the default set --
+     * the whole catalog (spec section 3.1) -- is what the
+     * first enable will seed.
      */
     fun enabledLists(ctx: Context): List<ResolvedList> {
         val enabled = Settings.adBlockEnabledLists(ctx)
-            ?: AdBlockCatalog.defaultSet(Locale.getDefault().language)
-                .map { it.id }.toSet()
+            ?: AdBlockCatalog.defaultSet().map { it.id }.toSet()
         val out = ArrayList<ResolvedList>()
         for (entry in AdBlockCatalog.ALL) {
             if (entry.id in enabled) {

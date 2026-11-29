@@ -4,8 +4,9 @@ import jp.kaleidpixel.pageloupe.AdBlockCatalog
 import jp.kaleidpixel.pageloupe.AdBlockState
 
 // JVM tests for the list catalog and the state table
-// (adblock-spec.md sections 2.6 and 3): the default set per
-// language, catalog hygiene (unique ids, https URLs), and
+// (adblock-spec.md sections 2.6 and 3): the first-run set
+// (the whole catalog, section 3.1), catalog hygiene
+// (unique ids, https URLs, the audit's corrections), and
 // the full truth table of AdBlockState.derive.
 // Run via the runUnitTests Gradle task.
 
@@ -21,45 +22,57 @@ private fun check(name: String, cond: Boolean) {
 }
 
 fun main() {
-    // -- Default set ------------------------------------------------
+    // -- First-run set: the whole catalog (section 3.1) ------------
     run {
-        val set = AdBlockCatalog.defaultSet("ja")
+        val set = AdBlockCatalog.defaultSet()
         check(
-            "japanese default set is defaults + japanese",
-            set.map { it.id } == listOf(
-                AdBlockCatalog.ID_EASYLIST,
-                AdBlockCatalog.ID_EASYPRIVACY,
-                AdBlockCatalog.ID_PETER_LOWE,
-                AdBlockCatalog.ID_ADGUARD_JAPANESE,
-            ),
+            "first-run set is the whole catalog, in order",
+            set.map { it.id } == AdBlockCatalog.ALL.map { it.id },
+        )
+        check(
+            "catalog holds 39 lists after the 2026-11-29 audit",
+            AdBlockCatalog.ALL.size == 39,
         )
     }
-    run {
-        val set = AdBlockCatalog.defaultSet("en")
-        check(
-            "english gets no regional list",
-            set.map { it.id } == listOf(
-                AdBlockCatalog.ID_EASYLIST,
-                AdBlockCatalog.ID_EASYPRIVACY,
-                AdBlockCatalog.ID_PETER_LOWE,
-            ),
-        )
-    }
+
+    // -- Audit outcomes (2026-11-29) ----------------------------------
     run {
         check(
-            "language tags are normalized",
-            AdBlockCatalog.regionalForLanguage("ja-JP")?.id ==
-                AdBlockCatalog.ID_ADGUARD_JAPANESE,
+            "polish filters removed (CC BY-NC-SA: NC terms are not catalogued)",
+            AdBlockCatalog.byId("polish-filters") == null,
         )
         check(
-            "german maps to easylist germany",
-            AdBlockCatalog.regionalForLanguage("de")?.id ==
-                "easylist-germany",
+            "albanian list removed (stale since 2024-07, 30 rules)",
+            AdBlockCatalog.byId("albanian-list") == null,
         )
         check(
-            "unknown language maps to nothing",
-            AdBlockCatalog.regionalForLanguage("xx") == null,
+            "no license label carries an NC condition",
+            AdBlockCatalog.ALL.none { "NC" in it.license },
         )
+        val korean = AdBlockCatalog.byId("korean-list")
+        check(
+            "korean list is the EasyList project's KoreanList",
+            korean?.url ==
+                "https://easylist-downloads.adblockplus.org/koreanlist.txt" &&
+                korean?.license == "GPL-3.0 以降",
+        )
+        val labels = mapOf(
+            "easylist-czech-slovak" to "CC BY-SA 4.0",
+            "abpvn" to "GPL-3.0",
+            "hufilter" to "CC BY 4.0",
+            "fanboy-social" to "CC BY 3.0",
+            "slovenian-list" to "Unlicense",
+            "finnish-list" to "Unlicense",
+            "estonian-list" to "CC0 1.0",
+            "latvian-list" to "CC BY-SA 4.0",
+            "greek-filters" to "CC BY-SA 4.0",
+        )
+        for ((id, label) in labels) {
+            check(
+                "license label of $id matches its own header",
+                AdBlockCatalog.byId(id)?.license == label,
+            )
+        }
     }
 
     // -- Catalog hygiene ----------------------------------------------
