@@ -30,8 +30,8 @@ android {
         applicationId = "jp.kaleidpixel.pageloupe"
         minSdk = 33
         targetSdk = 34
-        versionCode = 117
-        versionName = "0.45.0"
+        versionCode = 118
+        versionName = "0.45.1"
 
         // Only the owner's device ABI ships (docs/dependencies.md):
         // the ML Kit AARs carry four ABIs of native engines, and the

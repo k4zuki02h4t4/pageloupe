@@ -15,6 +15,11 @@ import java.util.Locale
  * reuse permission was verified. The remaining labels are
  * as researched when the catalog was built and are
  * recorded as unverified in docs/dependencies.md.
+ * EasyList and EasyPrivacy are dual-licensed
+ * (GPL-3.0-or-later / CC BY-SA 3.0); their labels show the
+ * GPL side by the owner's decision of 2026-11-29, recorded
+ * in docs/dependencies.md. Labels are display strings, not
+ * SPDX identifiers.
  *
  * [id] doubles as the X-PageLoupe-Blocked attribution value,
  * so ids are short ASCII slugs and never change once shipped.
@@ -51,12 +56,12 @@ object AdBlockCatalog {
         Entry(
             ID_EASYLIST, "EasyList",
             "https://easylist.to/easylist/easylist.txt",
-            "CC BY-SA 3.0", Group.DEFAULT,
+            "GPL-3.0 以降", Group.DEFAULT,
         ),
         Entry(
             ID_EASYPRIVACY, "EasyPrivacy",
             "https://easylist.to/easylist/easyprivacy.txt",
-            "CC BY-SA 3.0", Group.DEFAULT,
+            "GPL-3.0 以降", Group.DEFAULT,
         ),
         Entry(
             ID_PETER_LOWE, "Peter Lowe's Ad and tracking server list",
