@@ -2099,6 +2099,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (idx < 0) return
         val url = old.deferredUrl ?: old.currentUrl
         val wasActive = activeTab === old
+        // The flood policy's adopted origin, taken BEFORE
+        // the old tab is destroyed below: destroying resets
+        // its load-start latch, which would drop the
+        // home-sequence term of homeDisplayed and let the
+        // page under home key the carry marker during a
+        // home-originated load (review round 6, SEN-R6-1).
+        val adoptedOrigin = old.displayedSuppressionOrigin
         pageContainer.removeView(old.webView)
         beforeTabDestroyed(old)
         if (crashed) old.destroyAfterRendererDeath() else old.destroy()
@@ -2116,6 +2123,17 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         t.downloadPromptSuppressed = old.downloadPromptSuppressed
         t.permissionPromptSuppressed = old.permissionPromptSuppressed
         t.permissionWebViewCancels = old.permissionWebViewCancels
+        // The JS-dialog flood policy travels for the same
+        // reason (SEC-1 of v0.44.3): its records are the
+        // user's own suppression choices, releasable only
+        // explicitly — a rebuild the page can provoke by
+        // crashing its renderer must not shed them (nor the
+        // count they stand next to). The carry marker is
+        // keyed by the old tab's DISPLAYED document key
+        // (adoptedOrigin, captured above before the
+        // destroy): the first returning commit back to
+        // that origin is judged a carry.
+        t.jsDialogFlood.adoptFrom(old.jsDialogFlood, adoptedOrigin)
         // Desktop mode survives too: a crash recovery or Phase-2
         // rebuild must not silently revert the tab to mobile.
         // Set before the load block runs.
@@ -2426,15 +2444,39 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         recreateTabsPreservingUrls()
     }
 
+    /** What recreateTabsPreservingUrls carries across the
+     * rebuild of one tab. The flood policy is carried by
+     * reference and adopted (copied) by the new tab before
+     * the old one is used again — it never is.
+     * [displayedOrigin] is the key of the document the
+     * old tab was displaying, for the policy's carry
+     * marker. (Named apart from TabSessionStore.SavedTab:
+     * the two are unrelated shapes.) */
+    private data class RebuildEntry(
+        val url: String,
+        val secret: Boolean,
+        val desktopMode: Boolean,
+        val jsDialogFlood: JsDialogFloodPolicy,
+        val displayedOrigin: String?
+    )
+
     private fun recreateTabsPreservingUrls() {
         if (tabs.isEmpty()) return
         // Each tab keeps its OWN mode: rebuilding a secret tab as a
         // normal one would silently move its pages out of the secret
-        // space. The desktop-mode flag travels too.
+        // space. The desktop-mode flag travels too, and so does the
+        // JS-dialog flood policy: this recreation is a settings
+        // toggle, not a release, and the user's suppression choices
+        // are releasable only explicitly (SEC-1 of v0.44.3).
         // dtTargetTab needs no carry: the only caller closes
         // the panel first, which nulls it — a targetIdx carry
         // here would be unreachable for that reason.
-        val saved = tabs.map { Triple(it.deferredUrl ?: it.currentUrl, it.secret, it.desktopMode) }
+        val saved = tabs.map {
+            RebuildEntry(
+                it.deferredUrl ?: it.currentUrl, it.secret, it.desktopMode, it.jsDialogFlood,
+                it.displayedSuppressionOrigin
+            )
+        }
         val activeIdx = tabs.indexOf(activeTab).coerceAtLeast(0)
         for (t in tabs.toList()) {
             pageContainer.removeView(t.webView)
@@ -2451,13 +2493,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 // Same deferred rule as restore: only the active tab
                 // loads now; background tabs load when first shown, so a
                 // settings toggle does not reload every tab at once.
-                val t = newTab(secret = entry.second, activate = false)
-                t.adoptDesktopMode(entry.third)
-                if (BrowserTab.isHomeUrl(entry.first)) {
+                val t = newTab(secret = entry.secret, activate = false)
+                t.adoptDesktopMode(entry.desktopMode)
+                t.jsDialogFlood.adoptFrom(entry.jsDialogFlood, entry.displayedOrigin)
+                if (BrowserTab.isHomeUrl(entry.url)) {
                     t.loadHome()
                 } else {
-                    t.currentUrl = entry.first
-                    t.deferredUrl = entry.first
+                    t.currentUrl = entry.url
+                    t.deferredUrl = entry.url
                 }
                 if (i == activeIdx) newActive = t
             }
@@ -2625,6 +2668,59 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             ) {
                 hideMenu()
                 translatorFor(t).toggle()
+            }
+        }
+        MenuSpec.ActionId.RELEASE_DIALOG_SUPPRESSION -> {
+            // The explicit release for a user-chosen dialog
+            // suppression (SEN-386, owner decision 2026-11-29):
+            // the suppressed dialogs cannot offer to undo the
+            // choice themselves, so the menu carries it. The
+            // origin is the displayed document's — the same
+            // origin the dialogs are suppressed under, except
+            // during a home load in flight, where this key is
+            // already null while the committed key still
+            // suppresses (SEN-R8-1; the item is disabled for
+            // that window). Greyed out while that origin holds
+            // no record (the console export item's pattern),
+            // and on the start page: displayedSuppressionOrigin
+            // is null there, since the committed URL still
+            // names the previous page.
+            val origin = t.displayedSuppressionOrigin
+            menuRow(
+                menuIcon(item.icon), item.label,
+                enabled = origin != null &&
+                    t.jsDialogFlood.isUserSuppressed(origin)
+            ) {
+                hideMenu()
+                // Resolve at tap time (PER-127's snapshot
+                // rule), against the tab on screen NOW: the
+                // page may have moved while the menu was up,
+                // and the captured tab may even have been
+                // rebuilt (a renderer crash does not close
+                // the menu) — releasing on the destroyed tab
+                // would report success while the live tab's
+                // record stands (SEC-9 of v0.44.3).
+                val cur = activeTab
+                val tapOrigin = cur?.displayedSuppressionOrigin
+                if (cur != null && tapOrigin != null &&
+                    cur.jsDialogFlood.releaseUserSuppression(tapOrigin)
+                ) {
+                    android.widget.Toast.makeText(
+                        this@MainActivity,
+                        "このページのダイアログ抑止を解除しました",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    // The page moved while the menu was up
+                    // and the document on screen now holds no
+                    // record: say so, rather than letting the
+                    // tap vanish silently (SEN-R3-5).
+                    android.widget.Toast.makeText(
+                        this@MainActivity,
+                        "解除できるダイアログ抑止はありません",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
         MenuSpec.ActionId.DEVTOOLS -> menuRow(
@@ -3034,6 +3130,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         MenuSpec.Icon.ARROW_RIGHT -> R.drawable.ic_arrow_right
         MenuSpec.Icon.BOOKMARK_PLUS -> R.drawable.ic_bookmark_plus
         MenuSpec.Icon.BOOKMARK_MINUS -> R.drawable.ic_bookmark_minus
+        MenuSpec.Icon.MESSAGE_SQUARE_OFF -> R.drawable.ic_message_square_off
     }
 
     private fun hideMenu() {
@@ -7315,22 +7412,42 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // A commit changes what the tab shows: its thumbnail
         // is stale from here (PER-10).
         tab.thumbnailDirty = true
-        // A new document resets the tab's JS-dialog flood
-        // state (SEN-386): a fresh page may ask again. The
-        // test is the same loadStartedSinceCommit the history
-        // recording below uses. What counts as "fresh" is
-        // JsDialogResetPolicy (review round 4, SEN-1): a
-        // user-initiated load or an origin change resets; a
-        // page-caused same-origin commit (self-reload,
-        // script navigation, query churn) carries the count
-        // over, so a page cannot launder its dialog count
-        // through reloads. (Round 3 compared against
+        // A fresh start resets the tab's JS-dialog count
+        // (SEN-386): a fresh page may ask again. What resets
+        // is the count and the notices (and with them the
+        // automatic hard cap): a suppression the user chose
+        // for an origin is NOT navigation state and survives
+        // every commit until the menu releases it (owner
+        // decision, 2026-11-29). The test is the same
+        // loadStartedSinceCommit the history recording below
+        // uses. What counts as "fresh" is JsDialogResetPolicy
+        // (review round 4, SEN-1): a user-initiated load or
+        // an origin change resets; a page-caused same-origin
+        // commit (self-reload, script navigation, query
+        // churn) carries the count over, so a page cannot
+        // launder its dialog count through reloads. (Round 3
+        // compared against
         // tab.currentUrl, which onPageStarted has already
         // overwritten with the new URL by commit time, so
         // nearly every commit took the reload branch and
         // the state effectively never reset.)
         if (tab.loadStartedSinceCommit) {
-            if (JsDialogResetPolicy.shouldReset(
+            // A tab rebuilt around its document (renderer
+            // crash recovery, DevTools phase-2, the
+            // remote-debug recreation) adopted its flood
+            // state, and the first load commit back to the
+            // adopted origin is judged a carry, not a fresh
+            // start: the policy's one-shot carry
+            // marker judges it, and the reset rule below
+            // does not run for it (SEC-7/SEC-11 of v0.44.3).
+            // A rebuild that lands on a different origin
+            // spends the marker and falls back to the rule.
+            if (tab.jsDialogFlood.consumeAdoptedCarry(
+                    JsDialogResetPolicy.suppressionOrigin(url)
+                )
+            ) {
+                tab.jsDialogFlood.noteReload()
+            } else if (JsDialogResetPolicy.shouldReset(
                     tab.lastLoadUserNav, tab.previousCommittedUrl, url
                 )
             ) {
@@ -8209,7 +8326,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         var dialog: android.app.AlertDialog? = null,
         var input: android.widget.EditText? = null,
         /** The flood policy's suppress option (SEN-386), when offered. */
-        var suppressCheck: android.widget.CheckBox? = null
+        var suppressCheck: android.widget.CheckBox? = null,
+        /** The suppression key (SEN-386): the COMMITTED
+         * document's origin, or null when it has none. Set
+         * by presentJsDialog before any policy question is
+         * asked. (Not the displayed key: see the note at
+         * the assignment in presentJsDialog.) */
+        var origin: String? = null
     )
 
     private val pendingJsDialog = PendingSlot<PendingJsDialog>()
@@ -8266,27 +8389,68 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             DebugLog.log("jsdialog", "cancelled (another modal is pending: ${pendingModalKinds()}), secret=${entry.tab.secret}")
             return
         }
+        // The suppression key for everything below: the
+        // COMMITTED document's origin (null when it has
+        // none). Not the requesting frame's URL: a subframe
+        // that floods dialogs binds its choice to the page
+        // the user is looking at — the page the suppress
+        // option names — and the menu's release works in
+        // the same unit (the displayed page's origin), so a
+        // record can be reached by its release whenever
+        // that page is the displayed document (review
+        // round 1 of v0.44.3, SEN-1; the home-load window,
+        // where the page is still on screen but no longer
+        // the displayed document, is SEN-R8-1).
+        // The request URL still names the dialog's title.
+        // This is the committed key, NOT the displayed key
+        // (displayedSuppressionOrigin): the document that
+        // can present a dialog is the committed one, and
+        // while a home load is in flight that page is still
+        // on screen running scripts — excluding it here
+        // would switch its suppression OFF for exactly that
+        // window (review round 7, SEC-1). The displayed key
+        // governs the menu and tab rebuilds instead, where
+        // the user's view is what counts.
+        entry.origin = JsDialogResetPolicy.suppressionOrigin(entry.tab.lastCommittedUrl)
         if (entry.kind != PageFeaturePolicy.JsDialogKind.BEFORE_UNLOAD &&
-            entry.tab.jsDialogFlood.shouldSuppress()
+            entry.tab.jsDialogFlood.shouldSuppress(entry.origin)
         ) {
             // The page is flooding dialogs, or the user told
-            // it to stop (SEN-386): answer unseen until the
-            // next navigation. beforeunload is exempt — it
-            // cannot loop on its own, and answering it unseen
-            // would decide a navigation for the user.
+            // this origin to stop (SEN-386): answer unseen.
+            // A user-chosen suppression ends only through the
+            // menu's explicit release; the hard cap ends at
+            // the next fresh start. beforeunload is exempt —
+            // it cannot loop on its own, and answering it
+            // unseen would decide a navigation for the user.
             cancelJsResult(entry.result)
-            if (entry.tab.jsDialogFlood.claimHardCapNotice()) {
-                // Announced once per document (SEN-14):
+            if (entry.tab.jsDialogFlood.claimUserSuppressionNotice(entry.origin)) {
+                // Announced once per fresh start (SEN-3 of
+                // v0.44.3): the user's own choice outlives
+                // navigation now, so a returning user meets
+                // the first silent cancellation with a
+                // reminder of the choice and its release.
+                android.widget.Toast.makeText(
+                    this,
+                    "このページのダイアログは抑止中です（メニューから解除できます）",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            } else if (entry.tab.jsDialogFlood.claimHardCapNotice(entry.origin)) {
+                // Announced once per fresh start (SEN-14):
                 // silent auto-suppression reads as a hung
                 // page; the user can still navigate away or
                 // close the tab.
                 android.widget.Toast.makeText(
                     this,
-                    "このページのダイアログが多すぎるため、別のページへ移動するまで自動で閉じます",
+                    "このページのダイアログが多すぎるため、再読み込みするか別のサイトへ移動するまで自動で閉じます",
                     android.widget.Toast.LENGTH_LONG
                 ).show()
             }
-            DebugLog.log("jsdialog", "cancelled (dialog flood suppressed), secret=${entry.tab.secret}")
+            DebugLog.log(
+                "jsdialog",
+                "cancelled (dialog flood suppressed, user=" +
+                    "${entry.tab.jsDialogFlood.isUserSuppressed(entry.origin)}), " +
+                    "secret=${entry.tab.secret}"
+            )
             return
         }
         if (!pendingJsDialog.offer(entry)) {
@@ -8349,11 +8513,22 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // The flood policy's escape hatch (SEN-386): from the
         // second consecutive dialog on, the user can tell this
         // page to stop asking. beforeunload never carries it
-        // (it is exempt from the policy entirely).
+        // (it is exempt from the policy entirely). The option
+        // binds the COMMITTED page's origin (entry.origin),
+        // so it is offered only when the asking frame is that
+        // page — its origin matches, or it has none to name
+        // (the title then reads "this page" too). A named
+        // cross-origin frame's dialogs are NOT offered the
+        // option (review round 2 of v0.44.3, SEN-R2-1): the
+        // title names the frame, the record would bind the
+        // page around it, and selling one as the other
+        // misleads. Such floods are left to the hard cap.
         val flood = entry.tab.jsDialogFlood
+        val requestOrigin = JsDialogResetPolicy.suppressionOrigin(url)
         val suppressCheck =
             if (entry.kind != PageFeaturePolicy.JsDialogKind.BEFORE_UNLOAD &&
-                flood.offerSuppressOption()
+                flood.offerSuppressOption(entry.origin) &&
+                (requestOrigin == null || requestOrigin == entry.origin)
             ) {
                 android.widget.CheckBox(this).apply {
                     text = "このページのダイアログを今後表示しない"
@@ -8449,7 +8624,20 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private fun answerJsDialog(entry: PendingJsDialog, confirmed: Boolean) {
         if (pendingJsDialog.takeIf { it === entry } == null) return
         if (entry.suppressCheck?.isChecked == true) {
-            entry.tab.jsDialogFlood.noteUserChoseSuppress()
+            // The option is offered only with an origin to
+            // bind the choice to, so a checked box always has
+            // one; the let is the belt over that suspenders.
+            entry.origin?.let { entry.tab.jsDialogFlood.noteUserChoseSuppress(it) }
+            // Feedback at the moment of choice (SEN-3 of
+            // v0.44.3): the suppression now outlives
+            // navigation, so the user hears what it does and
+            // where its release lives, once, here — not on
+            // every later suppression.
+            android.widget.Toast.makeText(
+                this,
+                "このページのダイアログを表示しないようにしました（解除はメニューから）",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
         }
         try {
             if (entry.kind == null) {

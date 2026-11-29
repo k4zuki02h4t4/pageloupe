@@ -65,7 +65,7 @@ def build_manifest(mutate=None):
     lines = [
         f"N: android={NS} (line=2)",
         "  E: manifest (line=2)",
-        f"    A: {NS}:versionCode(0x0101021b)=115",
+        f"    A: {NS}:versionCode(0x0101021b)=116",
         f'    A: {NS}:versionName(0x0101021c)="0.44.0" (Raw: "0.44.0")',
         f"    A: {NS}:compileSdkVersion(0x01010572)=34",
         f'    A: {NS}:compileSdkVersionCodename(0x01010573)="14"'
@@ -449,8 +449,8 @@ case(
     ["unquoted attribute value with trailing content",
      "manifest attribute set mismatch"],
     mutate=lambda lines: replace(
-        lines, ":versionCode(0x0101021b)=115",
-        ":versionCode(0x0101021b)=115 junk"),
+        lines, ":versionCode(0x0101021b)=116",
+        ":versionCode(0x0101021b)=116 junk"),
 )
 case(
     "an unparsable element line",

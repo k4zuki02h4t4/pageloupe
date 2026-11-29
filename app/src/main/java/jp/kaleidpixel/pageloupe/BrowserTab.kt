@@ -508,6 +508,24 @@ class BrowserTab(
     val homeDisplayed: Boolean
         get() = isHomeDisplayed(homeCommitted, loadSequenceFromHome, isHomeUrl(currentUrl))
 
+    /**
+     * The JS-dialog suppression key of the document this
+     * tab is displaying (JsDialogResetPolicy.suppressionKey):
+     * null while home is displayed, when [lastCommittedUrl]
+     * names the page under home rather than what is shown.
+     * Every reader of the DISPLAYED key (the menu's release
+     * item, the tab rebuilds) goes through here; the dialog
+     * side deliberately reads the committed key directly
+     * instead (see presentJsDialog). Read it
+     * BEFORE destroy()/destroyAfterRendererDeath() when the
+     * value must describe the tab as it was: destroying
+     * resets the load-start latch, and with it the
+     * home-sequence term of [homeDisplayed] (review round 6
+     * of v0.44.3, SEN-R6-1).
+     */
+    val displayedSuppressionOrigin: String?
+        get() = JsDialogResetPolicy.suppressionKey(homeDisplayed, lastCommittedUrl)
+
     /** An explicit user navigation/reload happened: restart the death count. */
     fun noteUserNavigation() {
         rendererDeaths = 0
@@ -925,6 +943,11 @@ class BrowserTab(
                 // anything older belongs to a previous page.
                 titleArrivedSinceCommit = false
                 loadStartedSinceCommit = true
+                // The flood policy's adoption carry marker
+                // lives only for the rebuilt tab's first
+                // started load; a later start drops it
+                // (JsDialogFloodPolicy.noteLoadStarted).
+                jsDialogFlood.noteLoadStarted()
                 val userNav = userNavArmed
                 userNavArmed = false
                 lastLoadUserNav = userNav
@@ -1771,6 +1794,12 @@ class BrowserTab(
     }
 
     fun loadHome() {
+        // Landing on the start page abandons any restore a
+        // rebuild was carrying: the flood policy's adoption
+        // carry marker ends here, so what the user opens
+        // from home is judged by the ordinary reset rule
+        // (JsDialogFloodPolicy.dropAdoptedCarry).
+        jsDialogFlood.dropAdoptedCarry()
         // Colours come from the shared palette (colors.xml via
         // Colors.load), never literals, so a values-night palette
         // reaches the start page too. Opaque tokens become

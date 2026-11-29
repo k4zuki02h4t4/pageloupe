@@ -44,7 +44,7 @@ fun main() {
         "list structure",
         MenuSpec.ITEMS.map { tag(it) } == listOf(
             "A", "P", "A", "|",
-            "A", "A", "C", "|",
+            "A", "A", "A", "C", "|",
             "A", "C", "C", "A", "|",
             "A", "A",
         )
@@ -53,7 +53,7 @@ fun main() {
         "list labels",
         MenuSpec.ITEMS.map { labelOf(it) } == listOf(
             "閲覧履歴", "ダウンロード", "ブックマーク", "",
-            "ページ内検索", "翻訳", "デスクトップサイト", "",
+            "ページ内検索", "翻訳", "ダイアログの抑止を解除", "デスクトップサイト", "",
             "DevTools を開く", "リモートデバッグ", "コンソールログの記録", "コンソールログ書き出し", "",
             "設定", "終了",
         )
@@ -63,7 +63,7 @@ fun main() {
         MenuSpec.ITEMS.filterIsInstance<MenuSpec.Action>().map { it.id } ==
             listOf(
                 MenuSpec.ActionId.HISTORY, MenuSpec.ActionId.BOOKMARKS, MenuSpec.ActionId.FIND,
-                MenuSpec.ActionId.TRANSLATE,
+                MenuSpec.ActionId.TRANSLATE, MenuSpec.ActionId.RELEASE_DIALOG_SUPPRESSION,
                 MenuSpec.ActionId.DEVTOOLS, MenuSpec.ActionId.CONSOLE_EXPORT_PAGE,
                 MenuSpec.ActionId.SETTINGS, MenuSpec.ActionId.EXIT,
             )

@@ -20,19 +20,27 @@ package jp.kaleidpixel.pageloupe
  * does nothing at all. The PlaceholderId values double as the
  * promotion checklist for the features still to come.
  *
- * Four entries have state-dependent rendering. The first two
- * were decided by the owner on 2026-11-22: the DevTools item's
- * label below is its closed-state name and the renderer shows
- * "DevTools を閉じる" while the panel is open, and the
- * settings item opens a provisional settings page that holds
- * the debug-log toggle (the menu itself no longer carries that
- * toggle, and its gate must always have a UI path). The third
- * is the console-export item (2026-11-23): it is greyed out
- * while no recorded log files exist, because its page would
- * have nothing to export. The fourth is the translate item
- * (2026-11-27): its label below is the untranslated name and
- * the renderer shows "原文を表示" while the current page is
- * translated, mirroring the DevTools pattern.
+ * Five entries have state-dependent rendering:
+ * - The DevTools item (owner decision, 2026-11-22): its label
+ *   below is the closed-state name and the renderer shows
+ *   "DevTools を閉じる" while the panel is open.
+ * - The settings item (2026-11-22) opens a provisional settings
+ *   page that holds the debug-log toggle (the menu itself no
+ *   longer carries that toggle, and its gate must always have
+ *   a UI path).
+ * - The console-export item (2026-11-23) is greyed out while
+ *   no recorded log files exist, because its page would have
+ *   nothing to export.
+ * - The translate item (2026-11-27): its label below is the
+ *   untranslated name and the renderer shows "原文を表示"
+ *   while the current page is translated, mirroring the
+ *   DevTools pattern.
+ * - The dialog-suppression release (2026-11-29) is greyed out
+ *   while the displayed document's key holds no user-chosen
+ *   suppression (and always while the start page is shown):
+ *   it is the explicit release for a choice the
+ *   suppressed dialogs themselves can no longer offer to
+ *   undo, so the menu is where it lives.
  *
  * Items that used to be in the menu but are not in this spec
  * (new tab, reload, about) keep their features; they are simply
@@ -43,10 +51,11 @@ object MenuSpec {
     enum class Icon {
         HISTORY, DOWNLOAD, BOOKMARK, SEARCH, LANGUAGES, MONITOR,
         CODE, MONITOR_SMARTPHONE, FILE_TEXT, FILE_UP, SHARE_2, SETTINGS, POWER,
+        MESSAGE_SQUARE_OFF,
         ARROW_LEFT, HOME, ARROW_RIGHT, BOOKMARK_PLUS, BOOKMARK_MINUS,
     }
 
-    enum class ActionId { HISTORY, BOOKMARKS, FIND, TRANSLATE, DEVTOOLS, CONSOLE_EXPORT_PAGE, SETTINGS, EXIT }
+    enum class ActionId { HISTORY, BOOKMARKS, FIND, TRANSLATE, RELEASE_DIALOG_SUPPRESSION, DEVTOOLS, CONSOLE_EXPORT_PAGE, SETTINGS, EXIT }
     enum class CheckboxId { DESKTOP, REMOTE_DEBUG, CONSOLE_RECORD }
     enum class PlaceholderId { DOWNLOADS }
     enum class FooterId { BACK, HOME, FORWARD, BOOKMARK_TOGGLE, SHARE }
@@ -65,6 +74,7 @@ object MenuSpec {
         Separator,
         Action(ActionId.FIND, "ページ内検索", Icon.SEARCH),
         Action(ActionId.TRANSLATE, "翻訳", Icon.LANGUAGES),
+        Action(ActionId.RELEASE_DIALOG_SUPPRESSION, "ダイアログの抑止を解除", Icon.MESSAGE_SQUARE_OFF),
         Checkbox(CheckboxId.DESKTOP, "デスクトップサイト", Icon.MONITOR),
         Separator,
         Action(ActionId.DEVTOOLS, "DevTools を開く", Icon.CODE),
