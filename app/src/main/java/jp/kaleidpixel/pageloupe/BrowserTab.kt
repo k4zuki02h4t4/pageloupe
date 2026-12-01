@@ -258,7 +258,7 @@ class BrowserTab(
      * registration is filled in. */
     fun refreshSecretProfileRegistration() {
         if (secret && secretProfileApplied) {
-            SecretProfile.registerAdBlockClient()
+            SecretProfile.registerAdBlockClient(webView)
         }
     }
 

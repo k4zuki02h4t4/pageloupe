@@ -49,6 +49,23 @@ fun main() {
             SecretProfilePolicy.SECRET_PROFILE_NAME != "Default"
     )
 
+    // The generation sweep (v0.53.1) deletes by family membership,
+    // so the partitions must stay disjoint under that test too:
+    // the DevTools profile and the default profile are never
+    // secret-family names, whatever generation suffix follows.
+    check(
+        "the devtools profile is not a secret-family name",
+        !SecretProfilePolicy.isSecretProfileName(DevToolsProfilePolicy.PROFILE_NAME)
+    )
+    check(
+        "the default profile is not a secret-family name",
+        !SecretProfilePolicy.isSecretProfileName("Default")
+    )
+    check(
+        "a secret generation name is not the devtools profile name",
+        SecretProfilePolicy.generationName("0123abcdef") != DevToolsProfilePolicy.PROFILE_NAME
+    )
+
     println("ProfileNamesTest: $checks checks, $failures failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

@@ -531,16 +531,19 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // A killed process can leave a secret profile behind, and
         // secret data must not survive into a new process. This
         // runs on every onCreate, including activity recreation.
-        // On a fresh process the delete goes through before any
-        // tab exists. On a recreation the profile is typically
-        // still loaded in memory, so the attempt degrades to the
-        // in-place clear: cookies and storage are wiped and the
-        // HTTP cache's removal is requested (which is what makes
-        // the blank-restored secret tabs honest — they must not
-        // revive the previous session's logins), and the Service
-        // Worker residue follows the residual recorded in the
-        // design records until a delete succeeds. No-op when no
-        // secret profile exists or multi-profile is unsupported.
+        // On a fresh process, wipe() sweeps every secret-named
+        // profile on disk (older generations and the legacy name)
+        // before any tab exists, where deletes are accepted. On a
+        // recreation the current generation is typically still
+        // loaded in memory, so the attempt degrades to the
+        // in-place clear plus a generation retirement: cookies and
+        // storage are wiped and the HTTP cache's removal is
+        // requested (which is what makes the blank-restored
+        // secret tabs honest — they must not revive the previous
+        // session's logins), the restored tabs land on the fresh
+        // generation, and the Service Worker residue stays behind
+        // under the old name, unreachable. No-op when no secret
+        // profile exists or multi-profile is unsupported.
         SecretProfile.wipe(this, "activity create")
         // Draw edge to edge behind the system bars. While the app stays out
         // of the gesture bar's area, the OS draws a hairline border above
@@ -7934,17 +7937,28 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // profile: the secret profile is wiped too. While
             // secret tabs are open the profile cannot be
             // deleted, so it is cleared in place; with none
-            // open, wipe() attempts the delete and falls back
-            // to the same in-place clear when it is refused.
-            // The result only feeds secretCacheHandled: the
-            // cookies category does not itself promise a cache
-            // clear, but when the cache category is also
-            // checked it must not skip a clear that never ran.
-            secretCacheHandled = if (tabs.any { it.secret }) {
-                SecretProfile.clearInPlace(this, "clear data")
+            // open, wipeOutcome attempts the delete and falls
+            // back to the same in-place clear when it is refused.
+            // Both signals of the secret-side erasure are read.
+            // cacheHandled feeds secretCacheHandled: the cookies
+            // category does not itself promise a cache clear, but
+            // when the cache category is also checked it must not
+            // skip a clear that never ran. And an erasure that
+            // did not complete — either stage — is surfaced as a
+            // failure in its own right: with the generation
+            // retired, the cache category's own fallback would
+            // find no current generation and report success,
+            // masking the incomplete erasure (the pre-generation
+            // code re-referenced the fixed name and failed openly
+            // in this case), and a storage-stage failure would
+            // otherwise be reported to the user as deleted.
+            val secretOutcome = if (tabs.any { it.secret }) {
+                SecretProfile.clearCurrentInPlaceOutcome(this, "clear data")
             } else {
-                SecretProfile.wipe(this, "clear data")
+                SecretProfile.wipeOutcome(this, "clear data")
             }
+            if (!secretOutcome.completed) clearFailed = true
+            secretCacheHandled = secretOutcome.cacheHandled
         }
         if (clearCacheCheck.isChecked) {
             for (t in tabs) {
@@ -7959,7 +7973,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // category's secret wipe already requested the
             // cache clear within its in-place clear.
             if (!secretCacheHandled && tabs.none { it.secret && it.secretProfileApplied }) {
-                if (!SecretProfile.clearCacheInPlace(this, "clear data cache")) {
+                if (!SecretProfile.clearCurrentCacheInPlace(this, "clear data cache")) {
                     clearFailed = true
                 }
             }
@@ -8309,39 +8323,42 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
 
     /**
      * After secret tabs were closed and destroyed: if none remain,
-     * erase the secret profile. Deletion is attempted at once; a
-     * refusal (the native teardown can lag destroy()) is retried
-     * once on the next main-loop cycle — re-checking that no new
-     * secret tab has appeared in the meantime — and only then does
-     * the in-place clear run, so the retry's chance of a full
-     * delete is not spent by loading the profile first. When the
-     * app is finishing, the posted retry may never run; onDestroy's
-     * own wipe is the backstop for that path.
+     * erase the secret profile. The generation is retired
+     * synchronously — before anything can create a new secret
+     * tab — so new tabs land on a fresh name and the old
+     * generation's residue is unreachable from that moment, and
+     * deletion is attempted at once. On a refusal (on the target
+     * device an in-process delete is always refused once the
+     * profile is loaded), the posted pass erases the OLD name
+     * only: the delete is retried once on the next main-loop
+     * cycle (the native teardown can lag destroy(), and the
+     * retry's chance is not spent by loading the profile first),
+     * and only then does the in-place clear run on the old name.
+     * A secret tab created in the meantime lives on the new
+     * generation, so the erasure can no longer touch its data —
+     * the pre-rotation "superseded" trade-off (clearing the
+     * profile under a new tab) is gone. When the app is
+     * finishing, the posted pass may never run; the retired name
+     * stays in SecretProfile's pending-erasure set, which
+     * onDestroy's wipe retries — and a cold start's sweep is the
+     * final backstop.
      */
     private fun onSecretTabsClosed(closedWasSecret: Boolean, reason: String) {
         if (!SecretProfilePolicy.shouldWipeAfterSecretClose(
                 closedWasSecret, tabs.count { it.secret }
             )
         ) return
-        if (SecretProfile.deleteIfPossible(reason)) return
+        val oldName = SecretProfile.retireCurrentGeneration(reason) ?: return
+        if (SecretProfile.deleteIfPossible(oldName, reason)) {
+            SecretProfile.forgetPendingErasure(oldName)
+            return
+        }
         pageContainer.post {
-            when {
-                tabs.none { it.secret } -> {
-                    if (!SecretProfile.deleteIfPossible("$reason (retry)")) {
-                        SecretProfile.clearInPlace(this, "$reason (fallback)")
-                    }
-                }
-                else -> {
-                    // A new secret tab appeared before the retry:
-                    // deleting is off the table (its WebView uses
-                    // the profile), but the pending erasure must
-                    // not be dropped — the previous session's data
-                    // must not bleed into the new tab. The in-place
-                    // clear empties the profile under it; the new
-                    // tab's own data is moments old, and losing it
-                    // is the safe direction.
-                    SecretProfile.clearInPlace(this, "$reason (superseded)")
-                }
+            // The name leaves the pending set only when its
+            // erasure completed; an incomplete one leaves it
+            // pending for the next wipe to retry.
+            if (SecretProfile.eraseRetiredName(this, oldName, "$reason (retry)")) {
+                SecretProfile.forgetPendingErasure(oldName)
             }
         }
     }
