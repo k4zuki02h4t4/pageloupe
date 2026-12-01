@@ -7501,6 +7501,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         }
         refreshAddressBar()
         progressBar.visibility = if (t.isLoading) View.VISIBLE else View.GONE
+        // The tab count badge follows the active tab's mode
+        // (see updateTabCount), so it is refreshed here, at
+        // the one point every activation passes through:
+        // callers that only switch (the switcher pick) relied
+        // on creation/close call sites and left the previous
+        // mode's count on screen (v0.48.1 fix).
+        updateTabCount()
         // The active index is part of the saved session.
         saveTabSession()
     }
@@ -7586,7 +7593,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         renderSwitcher()
     }
 
-    /** The tab button shows the count of tabs in the active tab's mode. */
+    /** The tab button shows the count of tabs in the active
+     * tab's mode. Refresh ownership (v0.48.1, SEN-1):
+     * switchTo() calls this on every activation, so any path
+     * that switches the active tab is covered; the explicit
+     * call sites that remain exist only for tab additions and
+     * removals that do NOT activate (a background newTab, a
+     * background close, a restore with no active tab). A call
+     * right after a switchTo is a redundant duplicate, not a
+     * requirement. */
     private fun updateTabCount() {
         val mode = activeTab?.secret ?: false
         tabCountText.text = tabs.count { it.secret == mode }.toString()
