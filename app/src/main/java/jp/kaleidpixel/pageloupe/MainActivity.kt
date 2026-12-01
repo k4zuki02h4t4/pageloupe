@@ -290,11 +290,12 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
          * (review round 3, SEN-9): the session file could not
          * be read (or a corrupt copy could not be set aside),
          * so no save may overwrite it. Process scope — not an
-         * Activity field — because loadSavedSession runs only
-         * on the cold-start path: an Activity recreated with a
-         * Bundle never re-reads the file, and an instance
-         * field would silently unblock the overwrite this
-         * flag exists to prevent.
+         * Activity field — because the read can happen in any
+         * instance (the cold start, and since v0.49.0 the
+         * Bundle restore's title backfill), while the block
+         * must bind every instance: an instance field would
+         * silently unblock, in a recreated instance, the
+         * overwrite this flag exists to prevent.
          */
         @Volatile var tabSessionWriteBlocked = false
         /** Separator in folder-path displays (the breadcrumb
@@ -516,12 +517,35 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // re-validates its side, and the two restore
             // paths should not drift apart on what a display
             // URL may be (rebuildTabs is the shared loop).
+            // The Bundle carries no titles (it is system-held;
+            // the session file is the title's home), so the
+            // recorded titles are backfilled from the session
+            // file by URL (owner decision, v0.49.0): without
+            // this, a recreation restore would not only show
+            // untitled cards — the next session save would
+            // erase the file's titles with empty ones. Only an
+            // exact savable-URL match earns a title: the file
+            // may be older than the Bundle, and a title is only
+            // ever spent on the URL it was recorded for.
+            // (Secret tabs take no part on either side: the
+            // Bundle blanks their URLs so they cannot receive
+            // a title, and the file's secret entries are
+            // filtered out as SOURCES — a normal tab that
+            // happens to share a secret tab's URL must not
+            // inherit the secret page's name.)
+            val fileTitles = loadSavedSession()
+                ?.tabs
+                ?.filter { !it.secret && it.title.isNotEmpty() }
+                ?.associate { it.url to it.title }
+                ?: emptyMap()
             val newActive = rebuildTabs(
                 restoredUrls.mapIndexed { i, u ->
-                    Triple(
+                    val secret = restoredSecrets?.getOrNull(i) ?: false
+                    SavedTab(
                         u,
-                        restoredSecrets?.getOrNull(i) ?: false,
-                        restoredDesktops?.getOrNull(i) ?: false
+                        secret,
+                        restoredDesktops?.getOrNull(i) ?: false,
+                        if (secret) "" else fileTitles[savableTabUrl(u)] ?: ""
                     )
                 },
                 restoredActive
@@ -565,7 +589,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 // top of this onCreate, so their pages start
                 // logged out.
                 val newActive = rebuildTabs(
-                    session.tabs.map { Triple(it.url, it.secret, it.desktop) },
+                    session.tabs,
                     session.activeIndex
                 ) { it }
                 // A launch link on a cold start opens as its own
@@ -632,7 +656,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * tab at [activeIndex], coerced into range.
      */
     private fun rebuildTabs(
-        entries: List<Triple<String, Boolean, Boolean>>,
+        entries: List<SavedTab>,
         activeIndex: Int,
         checkedUrl: (String) -> String
     ): BrowserTab? {
@@ -641,17 +665,33 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         var newActive: BrowserTab? = null
         withRestoringTabs {
             for ((i, e) in entries.withIndex()) {
-                val t = newTab(secret = e.second, activate = false)
+                val t = newTab(secret = e.secret, activate = false)
                 // Desktop mode is part of the saved tab state;
                 // absent in state written by older builds,
                 // where it defaults to mobile.
-                t.adoptDesktopMode(e.third)
-                val url = checkedUrl(e.first)
+                t.adoptDesktopMode(e.desktop)
+                val url = checkedUrl(e.url)
                 if (url.isEmpty() || BrowserTab.isHomeUrl(url)) {
                     t.loadHome()
                 } else {
                     t.currentUrl = url
-                    t.deferredUrl = url
+                    // The title saved with this URL (v0.49.0),
+                    // minted as the deferred pair: the card
+                    // reads it through the tab's title (seeded
+                    // below), and the session save pairs it back
+                    // through the pair, so the live title
+                    // field's later moves cannot break the
+                    // pairing. This is the page's own recorded
+                    // title, not a display placeholder: the
+                    // history recorder only adopts titles
+                    // through the commit/arrival flags, which a
+                    // restored tab has not raised, and the
+                    // attribution stays unset — consumers that
+                    // present the title as the current page's
+                    // own (share) keep waiting for the load's
+                    // own title. The page's real title replaces
+                    // it when the tab loads.
+                    t.adoptDeferred(url, e.title, seedTitle = true)
                 }
                 if (i == active) newActive = t
             }
@@ -2073,7 +2113,17 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                     t.rendererDeaths = 0
                     if (!BrowserTab.isHomeUrl(url)) {
                         t.currentUrl = url
-                        t.deferredUrl = url
+                        // The dead tab's title for this URL
+                        // rides as the deferred pair (v0.49.0),
+                        // harvested by the same rule the
+                        // session save uses, so a rebuild does
+                        // not erase the name the card (and a
+                        // later session save) would show.
+                        val harvested = savedTabTitle(
+                            old.deferredUrl, old.deferredTitle, old.deferredTitleUrl,
+                            old.title, old.titleUrl, url
+                        )
+                        t.adoptDeferred(url, harvested, seedTitle = true)
                         // Carry the dead tab's navigation state:
                         // the deferred load in switchTo restores
                         // it instead of loading just this URL,
@@ -2496,7 +2546,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         val secret: Boolean,
         val desktopMode: Boolean,
         val jsDialogFlood: JsDialogFloodPolicy,
-        val displayedOrigin: String?
+        val displayedOrigin: String?,
+        /** The tab's title for [url], harvested by the
+         * session save's pairing rule (v0.49.0). */
+        val title: String
     )
 
     private fun recreateTabsPreservingUrls() {
@@ -2511,9 +2564,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // the panel first, which nulls it — a targetIdx carry
         // here would be unreachable for that reason.
         val saved = tabs.map {
+            val url = it.deferredUrl ?: it.currentUrl
             RebuildEntry(
-                it.deferredUrl ?: it.currentUrl, it.secret, it.desktopMode, it.jsDialogFlood,
-                it.displayedSuppressionOrigin
+                url, it.secret, it.desktopMode, it.jsDialogFlood,
+                it.displayedSuppressionOrigin,
+                savedTabTitle(
+                    it.deferredUrl, it.deferredTitle, it.deferredTitleUrl,
+                    it.title, it.titleUrl, url
+                )
             )
         }
         val activeIdx = tabs.indexOf(activeTab).coerceAtLeast(0)
@@ -2539,7 +2597,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                     t.loadHome()
                 } else {
                     t.currentUrl = entry.url
-                    t.deferredUrl = entry.url
+                    t.adoptDeferred(entry.url, entry.title, seedTitle = true)
                 }
                 if (i == activeIdx) newActive = t
             }
@@ -4929,7 +4987,20 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             return
         }
         val snapshot = tabs.map { t ->
-            SavedTab(t.deferredUrl ?: t.currentUrl, t.secret, t.desktopMode)
+            val url = t.deferredUrl ?: t.currentUrl
+            // The saved title must name the page at the saved
+            // URL, never a neighbour (v0.49.0): the pairing
+            // rule is the pure savedTabTitle — a deferred tab
+            // pairs the title recorded with its deferred URL,
+            // a loaded tab pairs its live title only while it
+            // is attributed to this URL. The codec drops the
+            // title anyway when the URL itself does not
+            // survive (blank or home).
+            val title = savedTabTitle(
+                t.deferredUrl, t.deferredTitle, t.deferredTitleUrl,
+                t.title, t.titleUrl, url
+            )
+            SavedTab(url, t.secret, t.desktopMode, title)
         }
         val active = tabs.indexOf(activeTab).coerceAtLeast(0)
         sessionWriter.submit { TabSessionCodec.encode(snapshot, active) }
@@ -7418,7 +7489,12 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 if (thumbCapturePendingFor === prev) thumbCapturePendingFor = null
                 // An unchanged page is not recaptured (PER-10):
                 // the draw is main-thread work on every switch.
-                if (prev.thumbnailDirty) {
+                // A tab holding a deferred URL is not captured
+                // either (v0.49.0): its screen does not show the
+                // deferred page — it is unloaded, or the capture
+                // stop's blank — so a capture could only record
+                // the wrong image under that page's name.
+                if (prev.thumbnailDirty && prev.deferredUrl == null) {
                     prev.captureThumbnail()
                     persistThumbnail(prev)
                 }
@@ -7486,6 +7562,12 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         val deferred = t.deferredUrl
         if (deferred != null) {
             t.deferredUrl = null
+            // The recorded title pair is NOT consumed with
+            // the URL (v0.49.0): it stays as the save's record
+            // of this page's name until the page's own title
+            // arrives or a different page commits (BrowserTab
+            // ends it in those places), so a save during this
+            // first load cannot erase the restored name.
             // A crash-rebuilt background tab may carry its
             // predecessor's navigation state: restoring it
             // keeps the back/forward history a plain load of
@@ -7691,6 +7773,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      */
     private fun persistThumbnail(tab: BrowserTab) {
         if (tab.secret) return
+        // Never file a mid-load frame (v0.49.0, generalizing
+        // the home rule below): while a load runs, the current
+        // URL has moved but the screen — and the just-captured
+        // bitmap — may still show the outgoing page, so filing
+        // now would leave that page's image under the new
+        // URL's key. The capture itself stays in memory and
+        // the tab stays dirty, so the settled page is captured
+        // and filed by the next capture entry.
+        if (tab.isLoading) return
         val bmp = tab.thumbnail ?: return
         val url = tab.currentUrl
         if (url.isBlank()) return
@@ -7797,7 +7888,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             if (thumbCapturePendingFor !== tab) return@post
             thumbCapturePendingFor = null
             if (!activityResumed || activeTab !== tab || !tabs.contains(tab)) return@post
-            if (!tab.thumbnailDirty) return@post
+            // A deferred tab's screen is not its deferred
+            // page (see the switchTo capture); skip it the
+            // same way.
+            if (!tab.thumbnailDirty || tab.deferredUrl != null) return@post
             tab.captureThumbnail()
             persistThumbnail(tab)
             refreshSwitcherCard(tab)
@@ -10002,7 +10096,30 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // 4 of v0.46.0). A genuine deferred URL names a
             // page the tab has not committed, so it never
             // equals `from` here.
-            tab.deferredUrl = from
+            if (tab.deferredUrl == null) {
+                // First stop: mint the stash WITH the page's
+                // title recorded (v0.49.0). The blank
+                // replacement may go on to report a title of
+                // its own into the live title field; the pair
+                // is what the session save pairs with this URL.
+                // A re-arm (the else of this condition, where
+                // the stash is already this page's) keeps the
+                // first stop's record — by then the live field
+                // may already hold the blank's.
+                tab.adoptDeferred(
+                    from,
+                    // The tab's own recorded pair rides the
+                    // harvest too (the rebuild sites' shape):
+                    // a stop during a restored tab's first
+                    // load must not overwrite the pair with ""
+                    // just because the page's own title has
+                    // not arrived yet.
+                    savedTabTitle(
+                        tab.deferredUrl, tab.deferredTitle, tab.deferredTitleUrl,
+                        tab.title, tab.titleUrl, from
+                    )
+                )
+            }
             tab.captureStopBlankArmed = true
         }
         DebugLog.log("perm", "capture stopped (tab left the foreground)")
@@ -10273,10 +10390,46 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     override fun onPause() {
+        // Capture the visible tab's thumbnail FIRST, before
+        // the flag below flips (v0.49.0): at onPause entry the
+        // activity is still resumed and the tab still on
+        // screen — the conditions the switchTo capture demands
+        // (its activityResumed guard is for captures attempted
+        // while already backgrounded, which this entry point
+        // is not). A page never switched away from would
+        // otherwise leave its restored switcher card with a
+        // stale (or no) image when the process is killed while
+        // paused. The guards mirror the other capture entries:
+        // with the switcher up, its deferred capture owns the
+        // active tab's freshness; a deferred tab's screen is
+        // not its deferred page; a loading tab's frame is
+        // mid-navigation — the current URL has moved but the
+        // screen still shows the outgoing page, so persisting
+        // now would file that page's image under the new
+        // URL's key (the finish re-raises dirty and the next
+        // capture takes the settled page). The persist step
+        // keeps its own exclusions (a secret tab's image never
+        // reaches the disk).
+        val visibleTab = activeTab
+        val switcherUp = ::switcher.isInitialized &&
+            switcher.visibility == View.VISIBLE
+        if (visibleTab != null && !switcherUp &&
+            visibleTab.deferredUrl == null && !visibleTab.isLoading &&
+            visibleTab.thumbnailDirty
+        ) {
+            visibleTab.captureThumbnail()
+            persistThumbnail(visibleTab)
+        }
         activityResumed = false
         // Flush the debounced history write (PER-4): the
         // process may be killed while paused.
         writeHistoryNow()
+        // The tab session flushes at the same point, for the
+        // same reason (v0.49.0): a title that arrived after
+        // the last URL change is part of the saved state now,
+        // and this is the last guaranteed chance to record it
+        // before a kill.
+        saveTabSession()
         // The visible tab pauses with the activity.
         activeTab?.webView?.onPause()
         super.onPause()

@@ -736,6 +736,48 @@ class BrowserTab(
     var deferredUrl: String? = null
 
     /**
+     * The title recorded FOR one page of this tab (v0.49.0):
+     * the name the session save pairs with that page's URL
+     * and the switcher card shows until the page's own title
+     * arrives. Minted together with a deferred URL through
+     * [adoptDeferred] (session restore, the tab rebuilds,
+     * the capture stop's stash), it OUTLIVES the deferred
+     * URL's consumption in switchTo: between the consumption
+     * and the loaded page's own title arriving, it is the
+     * only record of the page's name, and a session save in
+     * that window must not erase it. It ends when the tab's
+     * own title machinery takes over (a received title
+     * attributed to [deferredTitleUrl]) or when a committed
+     * replacement names a different URL
+     * ([fireDocumentReplaced]). It is deliberately separate
+     * from [title]: a live tab's title field keeps moving
+     * with its document (the capture stop's blank page
+     * reports its own), so the recorded page's name cannot
+     * be read back from it reliably.
+     */
+    var deferredTitle: String? = null
+
+    /** The URL [deferredTitle] belongs to; the pair is only
+     * ever spent on a save for this exact URL. */
+    var deferredTitleUrl: String? = null
+
+    /** Mint a deferred URL together with its recorded title
+     * (the pair is set here, nowhere else, so the two cannot
+     * drift apart at a call site). Restore and rebuild
+     * callers also seed the live title field ([seedTitle]:
+     * the switcher card reads it before the page loads), so
+     * the pair and the displayed value cannot drift apart
+     * either. The capture stop does not seed — its tab is
+     * live, and its title field belongs to the document on
+     * screen. */
+    fun adoptDeferred(url: String, title: String, seedTitle: Boolean = false) {
+        deferredUrl = url
+        deferredTitle = title
+        deferredTitleUrl = url
+        if (seedTitle) this.title = title
+    }
+
+    /**
      * This tab's navigation state (the WebView's back/forward
      * list) as of its last commit, captured with
      * WebView.saveState at commit time — while the renderer is
@@ -814,7 +856,7 @@ class BrowserTab(
      * itself (history recording, URL bookkeeping) down with
      * it, so an exception is logged, never propagated.
      */
-    private fun fireDocumentReplaced() {
+    private fun fireDocumentReplaced(committedUrl: String) {
         // The document a capture was granted to is gone, and
         // its tracks with it (SEN-382): the grant record and
         // any in-flight capture stop end here — at actual
@@ -834,8 +876,21 @@ class BrowserTab(
         // spelling, makes the call (review round 3).
         val stopBlank = captureStopBlankArmed
         captureStopBlankArmed = false
-        if (!stopBlank && deferredUrl != null) {
-            deferredUrl = null
+        if (!stopBlank) {
+            if (deferredUrl != null) deferredUrl = null
+            // The recorded title pair (v0.49.0) survives the
+            // deferred load's own replacement — the committed
+            // URL is the pair's URL — and ends at the first
+            // replacement that names a different page. The
+            // comparison uses the COMMITTED URL passed in:
+            // currentUrl still holds the load's requested URL
+            // at this point (it is only assigned after this
+            // hook runs), which a redirect would leave naming
+            // the pre-redirect page.
+            if (deferredTitleUrl != null && deferredTitleUrl != committedUrl) {
+                deferredTitle = null
+                deferredTitleUrl = null
+            }
         }
         try {
             listener.onDocumentReplaced(this)
@@ -1282,7 +1337,7 @@ class BrowserTab(
                     // consumers (page translation) must still
                     // hear about the replacement, or their state
                     // would outlive the document it belongs to.
-                    if (newDocumentLatch.onCommit()) fireDocumentReplaced()
+                    if (newDocumentLatch.onCommit()) fireDocumentReplaced(currentUrl)
                     // The home navigation also prunes the
                     // back/forward list (the forward entries past
                     // the page home was reached from are gone),
@@ -1366,7 +1421,7 @@ class BrowserTab(
                 // ends at its finish too (NewDocumentLatch).
                 val replacedDocument = newDocumentLatch.onCommit()
                 try {
-                    if (replacedDocument) fireDocumentReplaced()
+                    if (replacedDocument) fireDocumentReplaced(url)
                     listener.onPageCommitted(this@BrowserTab, url)
                 } finally {
                     // The commit consumed the load's user-nav
@@ -1582,6 +1637,22 @@ class BrowserTab(
                     title = clean
                     titleArrivedSinceCommit = true
                     titleUrl = TitleAttribution.onTitleReceived(lastCommittedUrl, currentUrl)
+                    // The page's own title has arrived for the
+                    // recorded pair's page (v0.49.0): the live
+                    // machinery owns the name from here, so the
+                    // recorded pair's work is done. Only while
+                    // no deferred URL is outstanding, though:
+                    // with a capture-stop stash standing, this
+                    // arrival may be the outgoing page's title
+                    // racing the stop's blank — the stash's
+                    // pair must survive it, or the save would
+                    // pair the stashed URL with nothing.
+                    if (deferredUrl == null &&
+                        deferredTitleUrl != null && deferredTitleUrl == titleUrl
+                    ) {
+                        deferredTitle = null
+                        deferredTitleUrl = null
+                    }
                     listener.onTitleChanged(this@BrowserTab)
                 }
             }

@@ -1,8 +1,12 @@
 package tests
 
+import jp.kaleidpixel.pageloupe.PageFeaturePolicy
 import jp.kaleidpixel.pageloupe.SavedTab
 import jp.kaleidpixel.pageloupe.TabSessionCodec
+import jp.kaleidpixel.pageloupe.capTabTitle
+import jp.kaleidpixel.pageloupe.savableTabTitle
 import jp.kaleidpixel.pageloupe.savableTabUrl
+import jp.kaleidpixel.pageloupe.savedTabTitle
 
 // JVM tests for the open-tab session codec (SEN-154): the
 // savable-URL rule, the length caps and tolerant decoding.
@@ -54,6 +58,170 @@ fun main() {
         "secret url is kept",
         decoded?.tabs?.get(1)?.url == "https://b.example/" &&
             decoded?.tabs?.get(1)?.secret == true,
+    )
+
+    // Titles (v0.49.0): the savable-title rule keeps a title
+    // only next to a real page URL.
+    check(
+        "title kept for a web url",
+        savableTabTitle("https://a.example/", "Example") == "Example",
+    )
+    check(
+        "title dropped for the home marker",
+        savableTabTitle("pageloupe://newtab/", "PageLoupe") == "",
+    )
+    check("title dropped for a blank url", savableTabTitle("", "Example") == "")
+    check(
+        "title cap truncates",
+        capTabTitle("x".repeat(600)).length == TabSessionCodec.MAX_TITLE_LENGTH,
+    )
+    check(
+        "title cap does not split a surrogate pair",
+        capTabTitle("x".repeat(511) + "\uD83D\uDE00" + "tail").length == 511,
+    )
+
+    // Titles round-trip, secret tabs included (same standing
+    // as their URLs in this file).
+    val titled = listOf(
+        SavedTab("https://a.example/", secret = false, desktop = false, title = "Alpha"),
+        SavedTab("https://b.example/", secret = true, desktop = false, title = "Beta"),
+        SavedTab("pageloupe://newtab/", secret = false, desktop = false, title = "Home"),
+        SavedTab("data:text/html,hi", secret = false, desktop = false, title = "Data"),
+    )
+    val titledDecoded = TabSessionCodec.decode(TabSessionCodec.encode(titled, 0))
+    check("title round trip normal", titledDecoded?.tabs?.get(0)?.title == "Alpha")
+    check("title round trip secret", titledDecoded?.tabs?.get(1)?.title == "Beta")
+    check(
+        "home tab keeps no title",
+        titledDecoded?.tabs?.get(2)?.title == "" &&
+            titledDecoded?.tabs?.get(2)?.url == "pageloupe://newtab/",
+    )
+    check(
+        "unsavable tab keeps no title",
+        titledDecoded?.tabs?.get(3)?.title == "" &&
+            titledDecoded?.tabs?.get(3)?.url == "",
+    )
+
+    // Documents written before titles existed decode with
+    // empty titles, and a titled document is not corruption.
+    val legacy = TabSessionCodec.decode(
+        """{"v":1,"active":0,"tabs":[{"u":"https://a.example/","s":0,"d":0}]}""",
+    )
+    check("legacy document has empty titles", legacy?.tabs?.get(0)?.title == "")
+    check(
+        "a titled document is not corrupt",
+        !TabSessionCodec.isCorruptDocument(TabSessionCodec.encode(titled, 0)),
+    )
+
+    // Decode re-validates titles like URLs: an over-cap title
+    // is truncated, and a title paired with a URL that does
+    // not survive is dropped with it.
+    val hostileTitle = TabSessionCodec.decode(
+        """{"v":1,"active":0,"tabs":[""" +
+            """{"u":"javascript:alert(1)","s":0,"d":0,"t":"Evil"},""" +
+            """{"u":"https://ok.example/","s":0,"d":0,"t":"${"z".repeat(600)}"}]}""",
+    )
+    check(
+        "decode drops the title of a dropped url",
+        hostileTitle?.tabs?.get(0)?.title == "",
+    )
+    check(
+        // The cleaning (PageFeaturePolicy.titleText) caps the
+        // title, inside the store's own 512 bound; the
+        // expectation is derived from the cleaning function
+        // itself rather than a copied constant.
+        "decode cleans and truncates an over-cap title",
+        hostileTitle?.tabs?.get(1)?.title?.length ==
+            PageFeaturePolicy.titleText("z".repeat(600))!!.length,
+    )
+
+    // Decode cleans titles (titleText): control and bidi
+    // characters never reach a restored tab's title field,
+    // and a non-string "t" is no title at all.
+    val dirtyTitle = TabSessionCodec.decode(
+        """{"v":1,"active":0,"tabs":[""" +
+            """{"u":"https://a.example/","s":0,"d":0,"t":"A\u202eB"},""" +
+            """{"u":"https://b.example/","s":0,"d":0,"t":null},""" +
+            """{"u":"https://c.example/","s":0,"d":0,"t":123}]}""",
+    )
+    check(
+        "decode strips bidi controls from titles",
+        dirtyTitle?.tabs?.get(0)?.title == "AB",
+    )
+    check("decode treats a null title as none", dirtyTitle?.tabs?.get(1)?.title == "")
+    check("decode treats a numeric title as none", dirtyTitle?.tabs?.get(2)?.title == "")
+
+    // The pairing rule (savedTabTitle): a recorded pair wins
+    // whenever it names the saved URL, never the live title
+    // field; a loaded tab pairs its live title only while it
+    // is attributed to the saved URL.
+    check(
+        "deferred pairs its recorded title",
+        savedTabTitle(
+            "https://a.example/", "Recorded", "https://a.example/",
+            "Live (blank page)", null, "https://a.example/",
+        ) == "Recorded",
+    )
+    check(
+        "deferred without a recorded title pairs none",
+        savedTabTitle(
+            "https://a.example/", null, null, "Live", null, "https://a.example/",
+        ) == "",
+    )
+    check(
+        // The pair outlives the deferred URL's consumption:
+        // during the restored tab's first load, a save still
+        // records the pair's title for the loading URL.
+        "consumed pair still pairs during the load",
+        savedTabTitle(
+            null, "Recorded", "https://a.example/",
+            "", null, "https://a.example/",
+        ) == "Recorded",
+    )
+    check(
+        // A pair naming a different page never spends on
+        // this URL; the live rules decide instead.
+        "pair for another page does not pair",
+        savedTabTitle(
+            null, "Recorded", "https://other.example/",
+            "Page", "https://a.example/", "https://a.example/",
+        ) == "Page",
+    )
+    check(
+        "loaded pairs an attributed title",
+        savedTabTitle(
+            null, null, null, "Page", "https://a.example/", "https://a.example/",
+        ) == "Page",
+    )
+    check(
+        "loaded drops an unattributed title",
+        savedTabTitle(
+            null, null, null, "Outgoing", "https://old.example/", "https://a.example/",
+        ) == "",
+    )
+    check(
+        "loaded drops a title with no attribution",
+        savedTabTitle(null, null, null, "Page", null, "https://a.example/") == "",
+    )
+
+    // Title budget: titles past the budget drop in order;
+    // the URLs under them are untouched. The cleaned length
+    // comes from the cleaning function itself, so the
+    // expectation tracks its cap instead of a copied number.
+    val longTitle = "q".repeat(200)
+    val cleanedLen = PageFeaturePolicy.titleText(longTitle)!!.length
+    val manyTitled = (0 until 100).map {
+        SavedTab("https://a.example/$it", secret = false, desktop = false, title = longTitle)
+    }
+    val titledBudgeted = TabSessionCodec.decode(TabSessionCodec.encode(manyTitled, 0))
+    check(
+        "title budget drops the tail titles",
+        titledBudgeted?.tabs?.count { it.title.isNotEmpty() } ==
+            TabSessionCodec.MAX_TOTAL_TITLE_LENGTH / cleanedLen,
+    )
+    check(
+        "title budget keeps every url",
+        titledBudgeted?.tabs?.all { it.url.isNotEmpty() } == true,
     )
 
     // Unsavable URLs keep their slot as blanks.
