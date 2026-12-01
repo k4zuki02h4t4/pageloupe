@@ -80,7 +80,7 @@ object MenuSpec {
     /** The scrollable list, top to bottom. */
     val ITEMS: List<ListEntry> = listOf(
         Action(ActionId.NEW_TAB, "新しいタブ", Icon.PLUS),
-        Action(ActionId.NEW_PRIVATE_TAB, "新しいプライベートタブ", Icon.GLASSES),
+        Action(ActionId.NEW_PRIVATE_TAB, "新しいシークレットタブ", Icon.GLASSES),
         Separator,
         Action(ActionId.BOOKMARKS, "ブックマーク", Icon.BOOKMARK),
         Placeholder(PlaceholderId.DOWNLOADS, "ダウンロード", Icon.DOWNLOAD),

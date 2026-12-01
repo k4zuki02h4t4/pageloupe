@@ -40,6 +40,13 @@
          declared for BOOT_COMPLETED; the job system itself
          re-delivers persisted jobs). -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- For the secret tab lock's BiometricPrompt (v0.53.0):
+         the framework prompt refuses to authenticate without
+         it (SecurityException). It is a normal (auto-granted)
+         permission and grants nothing by itself: the prompt
+         still needs an enrolled biometric or a device
+         credential, and the app never reads biometric data. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- Package visibility for ONE resolution (SEN-357): the
          file picker pins itself to the system's own

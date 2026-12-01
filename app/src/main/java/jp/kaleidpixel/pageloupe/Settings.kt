@@ -344,4 +344,47 @@ object Settings {
             )
             .apply()
     }
+
+    // -- Secret tab lock (v0.53.0) -------------------------
+    //
+    // Secret tabs are protected by the device's screen lock;
+    // the decisions live in SecretLockPolicy. Two facts are
+    // persisted here: the user's background grace timing,
+    // and the guard flag recording that secret tabs were
+    // seen while the device was secure — the memory the
+    // credential-disappearance wipe is judged against.
+
+    private const val KEY_SECRET_LOCK_TIMING = "secret_lock_timing"
+    private const val KEY_SECRET_GUARD_ARMED = "secret_guard_armed"
+
+    /** The background grace before secret tabs re-lock.
+     * Default IMMEDIATE (owner request, 2026-12-02: lock on
+     * return from the background; the timing is selectable
+     * because password-manager round trips background the
+     * app too). */
+    fun secretLockTiming(ctx: Context): SecretLockPolicy.Timing =
+        SecretLockPolicy.Timing.fromName(
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_SECRET_LOCK_TIMING, null),
+        )
+
+    fun setSecretLockTiming(ctx: Context, value: SecretLockPolicy.Timing) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_SECRET_LOCK_TIMING, value.name).apply()
+    }
+
+    /** Whether secret tabs existed while the device was
+     * secure, at the last check. Written by MainActivity's
+     * credential checks (the bookkeeping rule,
+     * SecretLockPolicy.guardAfterBookkeeping, and the wipe
+     * judgment's explicit writes); never read anywhere
+     * else. */
+    fun secretGuardArmed(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SECRET_GUARD_ARMED, false)
+
+    fun setSecretGuardArmed(ctx: Context, value: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_SECRET_GUARD_ARMED, value).apply()
+    }
 }

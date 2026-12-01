@@ -13,4 +13,5 @@ android.permission.INTERNET
 android.permission.MODIFY_AUDIO_SETTINGS
 android.permission.RECEIVE_BOOT_COMPLETED
 android.permission.RECORD_AUDIO
+android.permission.USE_BIOMETRIC
 jp.kaleidpixel.pageloupe.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION

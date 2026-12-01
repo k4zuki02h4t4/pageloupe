@@ -279,12 +279,22 @@ object PageFeaturePolicy {
      * to nobody. Every page-prompt entrance consults this —
      * JS dialogs and popups always did; downloads, permission
      * requests and fullscreen now do too.
+     *
+     * [secretLockedOut] is the secret tab lock's term
+     * (v0.53.0, review round 2 SEC-R2-2): while the lock is
+     * engaged, a secret tab's page must not put anything
+     * over the lock cover — a dialog is a separate window
+     * the cover cannot shade, and its text (or a prompt's
+     * input field) would expose the covered page's doing.
+     * The caller computes it as "this tab is secret AND the
+     * lock is active"; for a normal tab it is always false.
      */
     fun foregroundForPrompt(
         isActiveTab: Boolean,
         activityResumed: Boolean,
         activityStopped: Boolean,
-    ): Boolean = isActiveTab && activityResumed && !activityStopped
+        secretLockedOut: Boolean,
+    ): Boolean = isActiveTab && activityResumed && !activityStopped && !secretLockedOut
 
     /**
      * Whether a page-driven external-scheme navigation may
@@ -307,9 +317,10 @@ object PageFeaturePolicy {
         overlayVisible: Boolean,
         addressEditing: Boolean,
         modalPending: Boolean,
+        secretLockedOut: Boolean,
     ): Boolean =
         isMainFrame && hasGesture &&
-            foregroundForPrompt(isActiveTab, activityResumed, activityStopped) &&
+            foregroundForPrompt(isActiveTab, activityResumed, activityStopped, secretLockedOut) &&
             !overlayVisible && !addressEditing && !modalPending
 
     /**

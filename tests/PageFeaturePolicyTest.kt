@@ -930,25 +930,39 @@ fun main() {
     check(
         "foregroundForPrompt accepts the foreground tab",
         PageFeaturePolicy.foregroundForPrompt(
-            isActiveTab = true, activityResumed = true, activityStopped = false
+            isActiveTab = true, activityResumed = true, activityStopped = false,
+            secretLockedOut = false
         )
     )
     check(
         "foregroundForPrompt refuses a background tab",
         !PageFeaturePolicy.foregroundForPrompt(
-            isActiveTab = false, activityResumed = true, activityStopped = false
+            isActiveTab = false, activityResumed = true, activityStopped = false,
+            secretLockedOut = false
         )
     )
     check(
         "foregroundForPrompt refuses while paused",
         !PageFeaturePolicy.foregroundForPrompt(
-            isActiveTab = true, activityResumed = false, activityStopped = false
+            isActiveTab = true, activityResumed = false, activityStopped = false,
+            secretLockedOut = false
         )
     )
     check(
         "foregroundForPrompt refuses while stopped",
         !PageFeaturePolicy.foregroundForPrompt(
-            isActiveTab = true, activityResumed = true, activityStopped = true
+            isActiveTab = true, activityResumed = true, activityStopped = true,
+            secretLockedOut = false
+        )
+    )
+    // The secret lock's term (v0.53.0): a locked secret
+    // tab's page raises nothing over the lock cover, even
+    // in the plain foreground case.
+    check(
+        "foregroundForPrompt refuses a locked-out secret tab",
+        !PageFeaturePolicy.foregroundForPrompt(
+            isActiveTab = true, activityResumed = true, activityStopped = false,
+            secretLockedOut = true
         )
     )
 
@@ -964,9 +978,11 @@ fun main() {
         overlayVisible: Boolean = false,
         addressEditing: Boolean = false,
         modalPending: Boolean = false,
+        secretLockedOut: Boolean = false,
     ): Boolean = PageFeaturePolicy.externalHandoffAllowed(
         isMainFrame, hasGesture, isActiveTab, activityResumed,
-        activityStopped, overlayVisible, addressEditing, modalPending
+        activityStopped, overlayVisible, addressEditing, modalPending,
+        secretLockedOut
     )
     check("handoff allowed in the plain foreground case", handoff())
     check("handoff refused for a subframe", !handoff(isMainFrame = false))
@@ -977,6 +993,7 @@ fun main() {
     check("handoff refused under an overlay", !handoff(overlayVisible = true))
     check("handoff refused while editing the address", !handoff(addressEditing = true))
     check("handoff refused while a prompt is pending", !handoff(modalPending = true))
+    check("handoff refused for a locked-out secret tab", !handoff(secretLockedOut = true))
 
     // JS dialog titles (SEN-383): the requesting frame is
     // named relative to the committed top page.

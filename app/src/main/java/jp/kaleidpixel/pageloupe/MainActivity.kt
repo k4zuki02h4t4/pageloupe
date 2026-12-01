@@ -72,6 +72,57 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     /** Which list the tab switcher shows: false = normal tabs, true = secret tabs. */
     private var switcherSecretMode = false
     private var switcherQuery = ""
+    // Secret tab lock (owner request, 2026-12-02, v0.53.0):
+    // secret tabs are protected by the device's screen lock.
+    // The decisions are SecretLockPolicy's. The lock state
+    // itself (secretLockEngaged, backgroundedAtElapsedMs)
+    // lives in the companion, at process scope: a lock is a
+    // confidentiality state, not a viewing preference, so a
+    // same-process recreation (a day/night or locale change
+    // the manifest does not absorb, the system destroying
+    // the activity in the background) must not silently
+    // drop it the way the launch landing rule drops its
+    // adjustment (review round 1, SEN-1 / SEC-4). What
+    // stays per-instance is the prompt's own plumbing
+    // below: it is bound to this instance's window and is
+    // cancelled in onDestroy.
+    /** True while the system authentication prompt is up:
+     * gates re-entry, and keeps the prompt's own stop of
+     * the activity from counting as a backgrounding. */
+    private var secretAuthPromptShowing = false
+    /** The cancellation handle of the live prompt, kept so
+     * onDestroy can end the prompt with its activity
+     * instead of leaving the callback to fire into a dead
+     * instance (review round 1, PER-1 / SEN-4). */
+    private var secretAuthCancellation: android.os.CancellationSignal? = null
+    /** The action a successful authentication resumes (a
+     * mode flip, a switcher opening, a tab creation); null
+     * when the prompt only guards what is already on
+     * screen, where unlocking is the whole effect. */
+    private var pendingSecretAction: (() -> Unit)? = null
+    /** The secret tab count the guard flag was last
+     * refreshed for (see refreshSecretGuardArmed); -1 until
+     * the first refresh, so the first save always runs it. */
+    private var lastSecretTabCount = -1
+    /** Whether the lock cover is currently applied to the
+     * content under it (accessibility hiding follows the
+     * cover's transitions, see updateSecretLockCover). */
+    private var secretCoverApplied = false
+    /** The accessibility modes the cover replaced on the
+     * root's other children, restored when it comes down;
+     * null while the cover is down. */
+    private var secretCoverHiddenModes: HashMap<View, Int>? = null
+    /** The Recents screenshot setting last sent to the
+     * system (see updateRecentsScreenshot); null until the
+     * first update, so the first call always goes out. A
+     * fresh instance starts from the system default
+     * (enabled), and its first update — at the latest the
+     * resume one — corrects it before any pause. */
+    private var recentsScreenshotEnabled: Boolean? = null
+    private lateinit var secretLockOverlay: FrameLayout
+    /** The settings row's value line for the lock timing,
+     * refreshed whenever the settings page shows. */
+    private var secretLockTimingValue: TextView? = null
     private lateinit var menuSheet: LinearLayout
     private lateinit var menuScrim: View
     private lateinit var menuList: LinearLayout
@@ -285,6 +336,26 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
          */
         var activityCreatedInProcess = false
 
+        /** The secret tab lock itself (v0.53.0), at process
+         * scope like [activityCreatedInProcess]: set at a
+         * fresh process's create when secret tabs exist on a
+         * secure device, set again on a return from the
+         * background past the grace timing, cleared by a
+         * successful authentication — and carried across a
+         * same-process recreation, which must not unlock
+         * what the user never unlocked (review round 1,
+         * SEN-1 / SEC-4). */
+        var secretLockEngaged = false
+
+        /** Monotonic timestamp of the last onStop that was
+         * a real backgrounding (not the auth prompt's), read
+         * and cleared by the next onResume; null while
+         * foregrounded. Process scope for the same reason:
+         * an activity destroyed in the background and
+         * recreated before the return still owes the lock
+         * its elapsed time. */
+        var backgroundedAtElapsedMs: Long? = null
+
         const val STATE_TAB_URLS = "pageloupe.tabUrls"
         const val STATE_TAB_SECRETS = "pageloupe.tabSecrets"
         const val STATE_TAB_DESKTOPS = "pageloupe.tabDesktops"
@@ -463,14 +534,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // On a fresh process the delete goes through before any
         // tab exists. On a recreation the profile is typically
         // still loaded in memory, so the attempt degrades to the
-        // in-place clear: cookies and storage are wiped (which is
-        // what makes the blank-restored secret tabs honest — they
-        // must not revive the previous session's logins), and the
-        // cache / Service Worker residue follows the residual
-        // recorded in the design records until a delete succeeds. No-op
-        // when no secret profile exists or multi-profile is
-        // unsupported.
-        SecretProfile.wipe("activity create")
+        // in-place clear: cookies and storage are wiped and the
+        // HTTP cache's removal is requested (which is what makes
+        // the blank-restored secret tabs honest — they must not
+        // revive the previous session's logins), and the Service
+        // Worker residue follows the residual recorded in the
+        // design records until a delete succeeds. No-op when no
+        // secret profile exists or multi-profile is unsupported.
+        SecretProfile.wipe(this, "activity create")
         // Draw edge to edge behind the system bars. While the app stays out
         // of the gesture bar's area, the OS draws a hairline border above
         // the home bar; extending the app's own background underneath
@@ -642,6 +713,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 }
             }
         }
+        if (firstCreateInProcess) {
+            // A fresh process starts locked when secret tabs
+            // exist on a secure device (v0.53.0): viewing
+            // secret content asks for the device credential.
+            // The launch landing never shows a secret tab
+            // first, so nothing prompts here — the lock only
+            // arms the gates and the cover.
+            secretLockEngaged = hasSecretTabs() && deviceSecure()
+        }
         // Startup sweep of the persisted thumbnails (SEN-157):
         // files whose tab did not come back — a prune that a
         // dying process never got to run — are deleted here,
@@ -808,6 +888,11 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             )
         }
         when {
+            // The lock cover is the topmost thing on screen
+            // (v0.53.0): back leaves for a normal tab rather
+            // than dismissing anything underneath it.
+            ::secretLockOverlay.isInitialized &&
+                secretLockOverlay.visibility == View.VISIBLE -> leaveSecretToNormalTab()
             isFullscreenShowing() -> hideCustomView()
             // Full-screen pages cover the whole main column (the
             // DevTools panel and the find bar included), so back
@@ -1120,6 +1205,9 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         buildSettingsPage()
         buildExportPage()
         buildBookmarksPage()
+        // Last child of the root, so the lock cover sits
+        // above every page and the switcher (v0.53.0).
+        buildSecretLockOverlay()
 
         setContentView(root)
     }
@@ -1294,10 +1382,453 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         return seg
     }
 
+    // ---------- Secret tab lock (v0.53.0) ----------
+
+    /** Whether the device currently has a screen lock to
+     * protect secret tabs with (a PIN, pattern, password or
+     * an enrolled biometric — the keyguard's own answer). */
+    private fun deviceSecure(): Boolean =
+        (getSystemService(android.content.Context.KEYGUARD_SERVICE) as android.app.KeyguardManager)
+            .isDeviceSecure
+
+    private fun hasSecretTabs(): Boolean = tabs.any { it.secret }
+
+    /** The lock's effective state: engaged, with something
+     * to protect and something to protect it with. On a
+     * device without a screen lock the feature is inert —
+     * there is no credential to authenticate against. */
+    private fun secretLockActive(): Boolean =
+        secretLockEngaged && hasSecretTabs() && deviceSecure()
+
+    /** Whether [tab]'s page is locked out of raising UI of
+     * its own (the foreground predicate's secret term,
+     * PageFeaturePolicy.foregroundForPrompt): the tab is
+     * secret and the lock is active. One helper so every
+     * entrance computes it the same way (review round 3,
+     * SEN-R3-4). */
+    private fun isSecretLockedOut(tab: BrowserTab): Boolean =
+        tab.secret && secretLockActive()
+
+    /**
+     * Run [action] now, or after the user authenticates if
+     * the secret lock is engaged. A cancelled or failed
+     * authentication drops the action: whatever it would
+     * have shown stays hidden, and the cover is refreshed
+     * so already-visible secret content stays covered.
+     */
+    private fun requireSecretAuth(action: () -> Unit) {
+        if (!secretLockActive()) {
+            action()
+            return
+        }
+        // While a prompt is already deciding, a second
+        // request is dropped rather than queued over the
+        // first (review round 1, SEN-3): the system prompt
+        // covers the UI, so no user action is lost — the
+        // requester simply retries after the decision, and
+        // the first request's outcome is never silently
+        // replaced by a later one.
+        if (secretAuthPromptShowing) return
+        pendingSecretAction = action
+        showSecretAuthPrompt()
+    }
+
+    private fun showSecretAuthPrompt() {
+        if (secretAuthPromptShowing) return
+        secretAuthPromptShowing = true
+        DebugLog.log("secretlock", "auth prompt shown")
+        val prompt = android.hardware.biometrics.BiometricPrompt.Builder(this)
+            .setTitle("シークレットタブのロック解除")
+            .setDescription("シークレットタブを表示するには本人確認が必要です")
+            .setAllowedAuthenticators(
+                android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+            .build()
+        val signal = android.os.CancellationSignal()
+        secretAuthCancellation = signal
+        try {
+            prompt.authenticate(
+                signal,
+                mainExecutor,
+                object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(
+                        result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult,
+                    ) {
+                        secretAuthPromptShowing = false
+                        secretAuthCancellation = null
+                        secretLockEngaged = false
+                        // The prompt's own time away must not
+                        // count as a backgrounding for the next
+                        // return check.
+                        backgroundedAtElapsedMs = null
+                        val action = pendingSecretAction
+                        pendingSecretAction = null
+                        DebugLog.log("secretlock", "unlocked")
+                        updateSecretLockCover()
+                        action?.invoke()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        secretAuthPromptShowing = false
+                        secretAuthCancellation = null
+                        pendingSecretAction = null
+                        DebugLog.log("secretlock", "auth error code=$errorCode")
+                        updateSecretLockCover()
+                    }
+                    // onAuthenticationFailed is not terminal (the
+                    // prompt stays up for another attempt), so it
+                    // changes nothing here.
+                },
+            )
+        } catch (e: Exception) {
+            // authenticate() itself refused (a missing
+            // permission or an unavailable authenticator —
+            // review round 1, SEC-1): fail closed. The lock
+            // stays engaged, the pending action is dropped,
+            // and the flags are reset so the cover's retry
+            // button and the next return check still work.
+            secretAuthPromptShowing = false
+            secretAuthCancellation = null
+            pendingSecretAction = null
+            DebugLog.log("secretlock", "auth prompt failed to start: ${e.javaClass.simpleName}")
+            updateSecretLockCover()
+        }
+    }
+
+    /** Whether secret content is on screen right now: the
+     * active tab is secret, or the switcher is up showing
+     * the secret list. */
+    private fun secretContentShowing(): Boolean =
+        activeTab?.secret == true ||
+            (::switcher.isInitialized && switcher.visibility == View.VISIBLE && switcherSecretMode)
+
+    /**
+     * The Recents thumbnail follows what is on screen
+     * (owner decision, 2026-12-02, v0.53.0): while secret
+     * content is showing — a secret tab active, or the
+     * switcher open on its secret side — the system must
+     * not snapshot it into the Recents screen, where it
+     * would sit visible without authentication. This
+     * narrows the 2026-11-20 acceptance (a secret tab in
+     * the Recents thumbnail is acceptable) to the case
+     * where no lock exists to bypass: normal content keeps
+     * the thumbnail, secret content disables it.
+     * setRecentsScreenshotEnabled is API 33, the app's
+     * minSdk. Called wherever secret visibility can change:
+     * inside the cover update (tab switches, switcher
+     * open/close, auth results, the wipe, resumes) and on
+     * switcher mode flips. The last value sent is kept, so
+     * the frequent updates that change nothing do not call
+     * into the system each time (review round 3, PER-R3-1).
+     */
+    private fun updateRecentsScreenshot() {
+        val enabled = !secretContentShowing()
+        if (recentsScreenshotEnabled == enabled) return
+        recentsScreenshotEnabled = enabled
+        setRecentsScreenshotEnabled(enabled)
+    }
+
+    /**
+     * The cover's visibility follows one rule: while the
+     * lock is active, secret content — the active tab, or
+     * the switcher's secret list — never sits uncovered.
+     * The cover is opaque and topmost, so raising it is
+     * enough for every path that got secret content on
+     * screen before the lock engaged (a return from the
+     * background is the one that matters).
+     *
+     * The cover is more than a visual shade (review round
+     * 1, SEC-3): while it is up, everything under it leaves
+     * the accessibility tree (a screen reader must not be
+     * able to read the covered page aloud) and input focus
+     * is evacuated to the sink (a hardware keyboard must
+     * not keep typing into the covered WebView). Both are
+     * applied on the cover's transitions only, and restored
+     * when it comes down.
+     */
+    private fun updateSecretLockCover() {
+        if (!::secretLockOverlay.isInitialized) return
+        updateRecentsScreenshot()
+        val cover = secretLockActive() && secretContentShowing()
+        secretLockOverlay.visibility = if (cover) View.VISIBLE else View.GONE
+        if (cover == secretCoverApplied) return
+        secretCoverApplied = cover
+        if (cover) {
+            // Each child's own setting is remembered and
+            // restored verbatim: some children (the focus
+            // sink) deliberately stay out of the tree even
+            // uncovered, and a blanket AUTO would undo them.
+            val modes = HashMap<View, Int>()
+            for (i in 0 until root.childCount) {
+                val child = root.getChildAt(i)
+                if (child !== secretLockOverlay) {
+                    modes[child] = child.importantForAccessibility
+                    child.importantForAccessibility =
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                }
+            }
+            secretCoverHiddenModes = modes
+            hideKeyboard()
+            if (currentFocus != null) moveFocusToSink()
+        } else {
+            secretCoverHiddenModes?.forEach { (child, mode) ->
+                child.importantForAccessibility = mode
+            }
+            secretCoverHiddenModes = null
+        }
+    }
+
+    /** The cover's escape hatch and the back action while
+     * covered: leave the secret content for the newest
+     * normal tab instead of authenticating. A normal tab
+     * always exists while the app runs (v0.52.0's exit
+     * rule); the fallback only guards the invariant. */
+    private fun leaveSecretToNormalTab() {
+        if (::switcher.isInitialized && switcher.visibility == View.VISIBLE) {
+            hideSwitcher()
+        }
+        val landing = tabs.lastOrNull { !it.secret }
+        if (landing != null) {
+            if (landing !== activeTab) switchTo(landing)
+        } else {
+            newTab(secret = false)
+        }
+        updateSecretLockCover()
+    }
+
+    private fun buildSecretLockOverlay() {
+        val overlay = FrameLayout(this)
+        overlay.setBackgroundColor(Colors.SURFACE)
+        overlay.visibility = View.GONE
+        // Consumes every touch: nothing under the cover is
+        // reachable while it is up.
+        overlay.isClickable = true
+        val column = LinearLayout(this)
+        column.orientation = LinearLayout.VERTICAL
+        column.gravity = Gravity.CENTER_HORIZONTAL
+        val icon = ImageView(this)
+        icon.setImageResource(R.drawable.ic_lock)
+        icon.setColorFilter(Colors.ON_SURFACE_VARIANT)
+        icon.layoutParams = LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48))
+        column.addView(icon)
+        val title = Ui.textRow(this, "シークレットタブはロックされています", 16f)
+        title.gravity = Gravity.CENTER
+        val titleParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        titleParams.topMargin = Ui.dp(this, 16)
+        title.layoutParams = titleParams
+        column.addView(title)
+        val desc = Ui.textRow(
+            this, "表示するには端末の生体認証またはパスコードが必要です",
+            13f, Colors.ON_SURFACE_VARIANT,
+        )
+        desc.gravity = Gravity.CENTER
+        val descParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        descParams.topMargin = Ui.dp(this, 8)
+        desc.layoutParams = descParams
+        column.addView(desc)
+        val unlock = Ui.textRow(this, "ロック解除", 15f, Colors.PRIMARY)
+        unlock.background = Ui.roundBg(Colors.PRIMARY_CONTAINER, 20f, this)
+        unlock.setPadding(Ui.dp(this, 24), Ui.dp(this, 10), Ui.dp(this, 24), Ui.dp(this, 10))
+        val unlockParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        unlockParams.topMargin = Ui.dp(this, 24)
+        unlock.layoutParams = unlockParams
+        unlock.setOnClickListener { showSecretAuthPrompt() }
+        column.addView(unlock)
+        val toNormal = Ui.textRow(this, "通常タブを開く", 14f, Colors.ON_SURFACE_VARIANT)
+        toNormal.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10))
+        val toNormalParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        toNormalParams.topMargin = Ui.dp(this, 8)
+        toNormal.layoutParams = toNormalParams
+        toNormal.setOnClickListener { leaveSecretToNormalTab() }
+        column.addView(toNormal)
+        val columnParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        columnParams.gravity = Gravity.CENTER
+        overlay.addView(column, columnParams)
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        secretLockOverlay = overlay
+    }
+
+    /**
+     * Keep the guard flag tracking the tab set as it
+     * changes, not only at resumes (review round 1, SEN-2 /
+     * SEC-2): a secret tab created during a foreground stay
+     * must arm the flag at once, or the resume after the
+     * screen lock is removed would find the flag still down
+     * and let the tab survive unprotected. saveTabSession
+     * is the one funnel every tab-set change passes through
+     * (creation, closure, restore), so the refresh rides
+     * it; the secret count gates the work, so the frequent
+     * saves that change nothing (a plain tab switch) cost
+     * no keyguard query. The resume check remains as the
+     * backstop for secure-state changes with a static set.
+     */
+    private fun refreshSecretGuardArmed() {
+        val count = tabs.count { it.secret }
+        if (count == lastSecretTabCount) return
+        // The one bookkeeping rule (SecretLockPolicy.
+        // guardAfterBookkeeping): while session writes are
+        // blocked it returns null, and the flag, the count
+        // memo and the engagement all stay put — the first
+        // save after the block clears (a normal read, or
+        // clear-data's tabs category) settles them
+        // (review rounds 3–5).
+        // The keyguard query is skipped while blocked:
+        // the rule freezes the bookkeeping then, the memo
+        // cannot settle, and the short-circuit at the top
+        // would otherwise stop shielding the query on
+        // every save of a blocked stretch (review round 6,
+        // PER-R6-1). The decision itself still goes
+        // through the one pure rule.
+        val next = SecretLockPolicy.guardAfterBookkeeping(
+            Settings.secretGuardArmed(this), count,
+            !tabSessionWriteBlocked && count > 0 && deviceSecure(),
+            tabSessionWriteBlocked,
+        ) ?: return
+        lastSecretTabCount = count
+        // No secret tabs, nothing to protect: the
+        // engagement ends with the last one (review round
+        // 4, SEN-R4-2). Otherwise an engagement whose tabs
+        // are all gone (say, after clear-data) would cover
+        // a newly created secret tab the instant it exists,
+        // without the creation ever being gated.
+        if (count == 0) secretLockEngaged = false
+        Settings.setSecretGuardArmed(this, next)
+    }
+
+    /**
+     * The credential-disappearance check (owner decision,
+     * 2026-12-02, v0.53.0): if the device stopped being
+     * secure while secret tabs existed under a secure
+     * device, the secret tabs are deleted and recreated
+     * empty — never left behind unprotected. Runs at every
+     * resume (the launch one included); the arming flag in
+     * Settings is the memory across processes. A wipe also
+     * disengages the lock: nothing is left to protect.
+     * [secure] is the caller's single keyguard answer for
+     * this resume; it is only consulted when secret tabs
+     * exist.
+     */
+    private fun applySecretCredentialWipe(secure: Boolean) {
+        if (!hasSecretTabs()) {
+            // Nothing to wipe and nothing to arm; the only
+            // debt is a stale flag from tabs that are gone.
+            // (No keyguard query was owed for this resume:
+            // the caller passes false when there are no
+            // secret tabs — review round 1, PER-2.) Whether
+            // the debt may be settled is the bookkeeping
+            // rule's call: while session writes are blocked,
+            // "gone" is only known of memory — the file may
+            // still hold the tabs, and the armed flag is
+            // their only wipe protection (review rounds 4–5).
+            val next = SecretLockPolicy.guardAfterBookkeeping(
+                Settings.secretGuardArmed(this), 0, false, tabSessionWriteBlocked,
+            ) ?: return
+            Settings.setSecretGuardArmed(this, next)
+            lastSecretTabCount = 0
+            return
+        }
+        if (!SecretLockPolicy.shouldWipeSecretTabs(
+                true, secure, Settings.secretGuardArmed(this),
+            )
+        ) {
+            // The judgment site, not a bookkeeping point:
+            // with tabs present and no wipe owed, nextGuard-
+            // Armed can only arm or hold (an insecure reading
+            // with the flag armed is the wipe branch above),
+            // so settling the flag and the count memo here is
+            // safe even while session writes are blocked —
+            // the tabs in memory are then this process's own
+            // creations, which no blocked file will restore
+            // (review round 5, SEN question).
+            Settings.setSecretGuardArmed(
+                this,
+                SecretLockPolicy.nextGuardArmed(
+                    Settings.secretGuardArmed(this), tabs.count { it.secret }, secure,
+                ),
+            )
+            lastSecretTabCount = tabs.count { it.secret }
+            return
+        }
+        DebugLog.log("secretlock", "device credential removed; wiping secret tabs")
+        // The count memo is settled first, so the saves the
+        // wipe itself triggers (the landing switch, the
+        // final save below) cannot refresh the flag ahead
+        // of the ordering at the end of this function
+        // (review round 2, SEC-R2-3).
+        lastSecretTabCount = 0
+        val targets = tabs.filter { it.secret }
+        val activeWasWiped = activeTab != null && targets.contains(activeTab)
+        if (dtOpen && dtTargetTab != null && targets.contains(dtTargetTab)) {
+            closeRealDevTools()
+        }
+        for (t in targets) detachAndDestroyTab(t)
+        onSecretTabsClosed(true, "device credential removed")
+        secretLockEngaged = false
+        pendingSecretAction = null
+        if (::switcher.isInitialized && switcherSecretMode) {
+            switcherSecretMode = false
+            updateToggleVisuals()
+            if (switcher.visibility == View.VISIBLE) renderSwitcherNow()
+        }
+        if (activeWasWiped) {
+            val landing = tabs.lastOrNull { !it.secret }
+            if (landing != null) switchTo(landing) else newTab(secret = false)
+        }
+        saveTabSession()
+        // The wiped session must be ON DISK before the
+        // guard flag comes down (review round 2, SEC-R2-3):
+        // both stores write asynchronously, and a process
+        // death between them must find either the tabs
+        // still saved with the flag still armed (the next
+        // launch wipes again) or the tabs gone — never the
+        // flag down with the tabs still in the file, which
+        // would resurrect them unprotected and unwiped.
+        // While session writes are blocked (an unreadable
+        // file put them on hold), the save above could not
+        // touch the file at all, so the flag stays armed
+        // instead — the bookkeeping rule (SecretLockPolicy.
+        // guardAfterBookkeeping) in its ordering-critical
+        // form, since the flush must precede the write
+        // (review round 3, SEN-R3-3): the tabs are gone
+        // from memory, and if a later launch can read the
+        // file again, its resume check judges the wipe
+        // afresh from the still-armed flag.
+        if (!tabSessionWriteBlocked) {
+            sessionWriter.flush()
+            Settings.setSecretGuardArmed(this, false)
+        }
+        updateTabCount()
+        updateSecretLockCover()
+    }
+
     private fun setSwitcherMode(secret: Boolean) {
+        if (secret && secretLockActive()) {
+            // The flip itself waits for authentication: the
+            // synchronous render below would put the secret
+            // cards on screen in the same frame.
+            requireSecretAuth { setSwitcherMode(true) }
+            return
+        }
         if (switcherSecretMode == secret) return
         switcherSecretMode = secret
         DebugLog.log("tab", "switcher mode secret=$secret")
+        updateRecentsScreenshot()
         updateToggleVisuals()
         // Synchronous: a coalesced (posted) rebuild would leave the
         // OTHER mode's cards -- possibly secret tabs' thumbnails --
@@ -1440,6 +1971,11 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             switchTo(tabs.last())
             switcherSecretMode = activeTab?.secret ?: false
             updateToggleVisuals()
+            // The mode was rewritten directly, after the
+            // switch's own refresh ran under the old mode:
+            // refresh the cover and the Recents setting for
+            // the new one (review round 3, PER-R3-2).
+            updateSecretLockCover()
         } else {
             // The closed tabs were the other mode's, so no
             // switch follows to save for us: record the
@@ -5024,6 +5560,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      */
     private fun saveTabSession() {
         if (restoringTabs) return
+        // The secret lock's guard flag follows the tab set
+        // from here (see refreshSecretGuardArmed). Below
+        // the restore return on purpose (review round 2,
+        // PER-R2-2): a restore loop saves once per tab, and
+        // the flag only ever needs the finished set — the
+        // first save after the loop settles it, and the
+        // resume check is the backstop besides.
+        refreshSecretGuardArmed()
         // Blocked means hands off, unconditionally (review
         // round 4, PER-4): an empty session here is usually
         // just the last tab closing, which is NOT the user's
@@ -5790,6 +6334,47 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         }
         column.addView(row)
 
+        // The secret tab lock section (v0.53.0): secret tabs
+        // are protected by the device's screen lock, and the
+        // one choice is the background grace before a return
+        // re-locks — password-manager round trips background
+        // the app too, so the timing is the user's. The row
+        // opens a single-choice dialog; its description line
+        // mirrors the stored timing (refreshSecretLockRow,
+        // on every show).
+        val lockSection = Ui.textRow(this, "シークレットタブ", 13f, Colors.ON_SURFACE_VARIANT)
+        lockSection.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 4))
+        column.addView(lockSection)
+        val lockRow = LinearLayout(this)
+        lockRow.orientation = LinearLayout.HORIZONTAL
+        lockRow.gravity = Gravity.CENTER_VERTICAL
+        lockRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12))
+        val lockIcon = ImageView(this)
+        lockIcon.setImageResource(R.drawable.ic_lock)
+        lockIcon.setColorFilter(Colors.ON_SURFACE_VARIANT)
+        lockIcon.layoutParams = LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24))
+        lockRow.addView(lockIcon)
+        val lockTexts = LinearLayout(this)
+        lockTexts.orientation = LinearLayout.VERTICAL
+        lockTexts.setPadding(Ui.dp(this, 14), 0, 0, 0)
+        lockTexts.layoutParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        lockTexts.addView(Ui.textRow(this, "シークレットタブのロック", 15f))
+        val lockValue = Ui.textRow(this, "", 13f, Colors.ON_SURFACE_VARIANT)
+        secretLockTimingValue = lockValue
+        lockTexts.addView(lockValue)
+        lockRow.addView(lockTexts)
+        lockRow.setOnClickListener { showSecretLockTimingPicker() }
+        column.addView(lockRow)
+        val lockNote = Ui.textRow(
+            this,
+            "端末の生体認証またはパスコードで保護します。端末の画面ロックが無効化されると、シークレットタブは削除されます",
+            13f, Colors.ON_SURFACE_VARIANT,
+        )
+        lockNote.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 16), Ui.dp(this, 12))
+        column.addView(lockNote)
+
         // The ad-block section (spec section 5.1) is taller
         // than the screen once the list states and exceptions
         // are in, so it lives in its own scroll area under the
@@ -6309,8 +6894,46 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (currentFocus != null) moveFocusToSink()
         hideKeyboard()
         syncDebugLogRow()
+        refreshSecretLockRow()
         refreshAdBlockSection()
         settingsPage.visibility = View.VISIBLE
+    }
+
+    /** The settings line for the secret lock timing: the
+     * stored choice, or the missing-lock fact that makes
+     * the feature inert on this device (v0.53.0). */
+    private fun refreshSecretLockRow() {
+        val view = secretLockTimingValue ?: return
+        view.text = if (!deviceSecure()) {
+            "端末に画面ロックが設定されていません"
+        } else {
+            "戻ってきたときのロック: ${secretLockTimingLabel(Settings.secretLockTiming(this))}"
+        }
+    }
+
+    private fun secretLockTimingLabel(timing: SecretLockPolicy.Timing): String =
+        when (timing) {
+            SecretLockPolicy.Timing.IMMEDIATE -> "すぐにロック"
+            SecretLockPolicy.Timing.AFTER_30_SECONDS -> "30秒後にロック"
+            SecretLockPolicy.Timing.AFTER_1_MINUTE -> "1分後にロック"
+            SecretLockPolicy.Timing.AFTER_5_MINUTES -> "5分後にロック"
+            SecretLockPolicy.Timing.NEVER -> "バックグラウンドではロックしない"
+        }
+
+    private fun showSecretLockTimingPicker() {
+        val timings = SecretLockPolicy.Timing.entries
+        AlertDialog.Builder(this)
+            .setTitle("ロックするタイミング")
+            .setSingleChoiceItems(
+                timings.map { secretLockTimingLabel(it) }.toTypedArray(),
+                timings.indexOf(Settings.secretLockTiming(this)),
+            ) { dialog, which ->
+                Settings.setSecretLockTiming(this, timings[which])
+                refreshSecretLockRow()
+                dialog.dismiss()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun hideSettingsPage() {
@@ -7275,6 +7898,11 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // "削除しました" followed a refusal.
             if (historyClearRefused) clearFailed = true
         }
+        // Whether the cookies category already handled the
+        // secret profile (its cache clear rides along); the
+        // cache category below consults this to avoid asking
+        // for the same clear twice in one operation.
+        var secretCacheHandled = false
         if (clearCookiesCheck.isChecked) {
             // deleteAllData and the cookie manager below only
             // reach the default profile. That is the whole
@@ -7308,15 +7936,32 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // deleted, so it is cleared in place; with none
             // open, wipe() attempts the delete and falls back
             // to the same in-place clear when it is refused.
-            if (tabs.any { it.secret }) {
-                SecretProfile.clearInPlace("clear data")
+            // The result only feeds secretCacheHandled: the
+            // cookies category does not itself promise a cache
+            // clear, but when the cache category is also
+            // checked it must not skip a clear that never ran.
+            secretCacheHandled = if (tabs.any { it.secret }) {
+                SecretProfile.clearInPlace(this, "clear data")
             } else {
-                SecretProfile.wipe("clear data")
+                SecretProfile.wipe(this, "clear data")
             }
         }
         if (clearCacheCheck.isChecked) {
             for (t in tabs) {
                 t.webView.clearCache(true)
+            }
+            // The loop reaches only open tabs' profiles. The
+            // secret profile's cache still needs its own clear
+            // when nothing above reached it: a secret tab whose
+            // profile was actually applied is part of the loop
+            // (one whose application failed runs on the default
+            // profile and reaches nothing), and the cookies
+            // category's secret wipe already requested the
+            // cache clear within its in-place clear.
+            if (!secretCacheHandled && tabs.none { it.secret && it.secretProfileApplied }) {
+                if (!SecretProfile.clearCacheInPlace(this, "clear data cache")) {
+                    clearFailed = true
+                }
             }
         }
         if (clearSiteSettingsCheck.isChecked) {
@@ -7492,6 +8137,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * search with the old tab's text (review SEN-1 / SEN-2,
      * v0.48.0). [origin] names the entry point in the log. */
     private fun openNewTabFromUi(secret: Boolean, origin: String) {
+        if (secret && secretLockActive()) {
+            // Creating a secret tab enters secret mode, so
+            // it authenticates like every other entry while
+            // the lock is engaged (v0.53.0).
+            requireSecretAuth { openNewTabFromUi(true, origin) }
+            return
+        }
         closeFindIfOpen()
         DebugLog.log("tab", "new tab from $origin, secret=$secret")
         newTab(secret).loadHome()
@@ -7651,6 +8303,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         updateTabCount()
         // The active index is part of the saved session.
         saveTabSession()
+        // The lock cover follows the active tab (v0.53.0).
+        updateSecretLockCover()
     }
 
     /**
@@ -7674,7 +8328,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             when {
                 tabs.none { it.secret } -> {
                     if (!SecretProfile.deleteIfPossible("$reason (retry)")) {
-                        SecretProfile.clearInPlace("$reason (fallback)")
+                        SecretProfile.clearInPlace(this, "$reason (fallback)")
                     }
                 }
                 else -> {
@@ -7686,7 +8340,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                     // clear empties the profile under it; the new
                     // tab's own data is moments old, and losing it
                     // is the safe direction.
-                    SecretProfile.clearInPlace("$reason (superseded)")
+                    SecretProfile.clearInPlace(this, "$reason (superseded)")
                 }
             }
         }
@@ -7735,6 +8389,9 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             if (switcher.visibility == View.VISIBLE && switcherSecretMode != next.secret) {
                 switcherSecretMode = next.secret
                 updateToggleVisuals()
+                // Same direct rewrite as closeAllTabsInMode:
+                // refresh for the new mode (PER-R3-2).
+                updateSecretLockCover()
             }
         }
         updateTabCount()
@@ -7756,6 +8413,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     private fun showSwitcher() {
+        if (secretLockActive() && activeTab?.secret == true) {
+            // Opening on a secret tab would render the
+            // secret list synchronously (see below), so the
+            // opening itself waits for authentication. A
+            // cancel opens nothing; the cover is already up
+            // over the tab (updateSecretLockCover).
+            requireSecretAuth { showSwitcher() }
+            return
+        }
         expireActiveTabPopupProbes()
         val opening = activeTab
         switcherSecretMode = opening?.secret ?: false
@@ -7767,6 +8433,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // thumbnails -- for one frame.
         renderSwitcherNow()
         switcher.visibility = View.VISIBLE
+        updateSecretLockCover()
         // The thumbnail capture itself is deferred until after
         // this open is on screen: WebView.draw costs ~5-8ms
         // warm and up to ~30ms for a page's first capture on
@@ -7783,6 +8450,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         hideTabMenu()
         hideKeyboard()
         switcher.visibility = View.GONE
+        updateSecretLockCover()
         // Drop the built cards: their ImageViews keep the last
         // rendered thumbnails alive for as long as the switcher
         // stays hidden. Opening the switcher
@@ -8910,11 +9578,16 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * the activity's state for it. Downloads, permission
      * requests, fullscreen and JS dialogs all consult it, so
      * an approval can never be raised — and its arm delay
-     * spent — while the user is away.
+     * spent — while the user is away. The secret lock adds
+     * its term here, in the one predicate (v0.53.0, review
+     * round 2 SEC-R2-2): a locked secret tab's page raises
+     * nothing, because a dialog window sits above the lock
+     * cover the tab is under.
      */
     private fun isForegroundFor(tab: BrowserTab): Boolean =
         PageFeaturePolicy.foregroundForPrompt(
-            tab === activeTab, activityResumed, activityStopped
+            tab === activeTab, activityResumed, activityStopped,
+            isSecretLockedOut(tab),
         )
 
     override fun canOpenPopup(tab: BrowserTab): Boolean =
@@ -8948,7 +9621,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         PageFeaturePolicy.externalHandoffAllowed(
             isMainFrame, hasGesture,
             tab === activeTab, activityResumed, activityStopped,
-            isAnyOverlayVisible(), addressEditing, isUserModalPending()
+            isAnyOverlayVisible(), addressEditing, isUserModalPending(),
+            isSecretLockedOut(tab),
         )
 
     override fun onPopupTab(tab: BrowserTab, url: String) {
@@ -10503,6 +11177,46 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         super.onResume()
         activityResumed = true
         activeTab?.webView?.onResume()
+        // Secret tab lock (v0.53.0). First the credential
+        // check: a device that stopped being secure loses
+        // its secret tabs at the first moment the app can
+        // act on it. Then the return lock: a stay in the
+        // background past the grace timing re-engages the
+        // lock, the cover goes up over any secret content
+        // on screen, and the prompt follows. The prompt is
+        // offered only for the engagement this resume made:
+        // a resume that merely returns from the prompt
+        // itself (a cancelled credential screen can cycle
+        // the lifecycle) must not re-prompt unasked — the
+        // cover's button is the retry.
+        // One keyguard query serves both checks, and only
+        // when secret tabs exist at all (review round 1,
+        // PER-2): the common no-secret-tabs resume never
+        // pays the Binder call. [lockSecure] is that query's
+        // answer; with no secret tabs it is false BY
+        // CONVENTION (never queried), not a device fact —
+        // both consumers take hasSecretTabs alongside and
+        // short-circuit on it (review round 2, SEN-R2-3).
+        val lockSecure = hasSecretTabs() && deviceSecure()
+        applySecretCredentialWipe(lockSecure)
+        val stoppedAt = backgroundedAtElapsedMs
+        backgroundedAtElapsedMs = null
+        var newlyLocked = false
+        if (stoppedAt != null && !secretLockEngaged &&
+            SecretLockPolicy.shouldLockOnReturn(
+                Settings.secretLockTiming(this),
+                android.os.SystemClock.elapsedRealtime() - stoppedAt,
+                hasSecretTabs(), lockSecure,
+            )
+        ) {
+            secretLockEngaged = true
+            newlyLocked = true
+            DebugLog.log("secretlock", "locked on return from background")
+        }
+        updateSecretLockCover()
+        if (newlyLocked && secretLockActive() && secretContentShowing()) {
+            requireSecretAuth { }
+        }
         // A memory trim while stopped may have emptied a still-open
         // switcher's grid: refill it now that the
         // screen is visible again.
@@ -10682,6 +11396,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     override fun onStop() {
+        // The secret lock's background clock starts here
+        // (v0.53.0): onStop is where the activity is fully
+        // gone, unlike onPause, which in-window dialogs
+        // also cause. The auth prompt's own stop is not a
+        // backgrounding — its flag is already up by the
+        // time it can stop this activity.
+        if (!secretAuthPromptShowing) {
+            backgroundedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
+        }
         // Flush again here, not only in onPause (review
         // round 2, SEN-6): a commit or title fill-in that
         // lands while paused rearms the debounce, and the
@@ -10774,6 +11497,16 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // continues in the engine; only the display ends.
         adBlockInitDialog?.let { if (it.isShowing) it.dismiss() }
         adBlockInitDialog = null
+        // The secret lock's auth prompt likewise (review
+        // round 1, PER-1 / SEN-4): cancel it with its
+        // activity so its callback cannot fire into this
+        // dead instance, and let the pending action die
+        // here. The lock state itself is process scope and
+        // deliberately NOT reset: a recreation inherits it.
+        secretAuthCancellation?.cancel()
+        secretAuthCancellation = null
+        secretAuthPromptShowing = false
+        pendingSecretAction = null
         pageTranslators.values.forEach { it.destroy() }
         pageTranslators.clear()
         translateRunOwner = null
@@ -10793,7 +11526,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // retry is pointless here, so this is the synchronous
             // delete-or-clear; the next start's wipe backstops
             // anything the teardown timing refuses.
-            SecretProfile.wipe("activity finish")
+            SecretProfile.wipe(this, "activity finish")
         }
         super.onDestroy()
     }
