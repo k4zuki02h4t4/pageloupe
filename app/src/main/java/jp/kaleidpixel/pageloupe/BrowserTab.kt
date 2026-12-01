@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -1066,8 +1067,8 @@ class BrowserTab(
         // Scrolling changes what a thumbnail would show
         // (PER-10): mark it stale instead of recapturing on
         // every tab switch.
-        webView.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-            if (scrollY != oldScrollY) thumbnailDirty = true
+        webView.setOnScrollChangeListener { _, scrollX, scrollY, oldScrollX, oldScrollY ->
+            if (scrollY != oldScrollY || scrollX != oldScrollX) thumbnailDirty = true
         }
         val s = webView.settings
         s.javaScriptEnabled = true
@@ -2226,9 +2227,10 @@ class BrowserTab(
      * thumbnail capture (PER-10): set by a commit, by
      * scrolling and by a finished load, cleared by
      * [captureThumbnail] — and only when the page is not
-     * still loading, so a mid-load capture stays dirty and
-     * is retaken after the finish (review round 2,
-     * SEN-16). Capturing is
+     * still loading and the capture did not come back a
+     * single flat color, so a mid-load or unpainted capture
+     * stays dirty and is retaken later (review round 2,
+     * SEN-16; the flat-color case is v0.50.0). Capturing is
      * a main-thread draw of the whole viewport, so a switch
      * between two tabs the user merely peeked at should not
      * pay it again for an unchanged page. Accepted residual:
@@ -2240,26 +2242,87 @@ class BrowserTab(
 
     /**
      * Snapshot the page into [thumbnail] for the tab switcher card. The full
-     * page width is kept and only the top of the viewport is taken, at exactly
-     * the card's aspect ratio, so the card never crops the left/right edges.
-     * Best effort.
+     * page width is kept and only the top of the viewport is taken, at the
+     * card's aspect ratio, so in portrait the card never crops the left/right
+     * edges; in landscape the capture height clamps to the viewport (see
+     * [ThumbnailGeometry]) and the card's center-crop trims the sides
+     * instead. The canvas transform comes from
+     * [ThumbnailGeometry]: without its scroll translation the
+     * draw renders the document's top, which comes back blank
+     * once the page is scrolled. Best effort. [site] names
+     * the calling entry point for the debug log.
+     *
+     * Returns whether the capture may be persisted. What a
+     * capture means — adopt it as the in-memory image, clear
+     * [thumbnailDirty], persist it — is decided by
+     * [ThumbnailSampler.decide]: a capture that came back a
+     * single flat color (an unpainted or un-rasterized
+     * frame) changes nothing at all, so a later capture
+     * retakes the tab, an existing image is never displaced
+     * by a blank one, and with no image yet the placeholder
+     * and the persisted-image load-back stay in charge.
+     * (Accepted trade-off: a page that genuinely turns flat
+     * keeps showing its previous image, or the placeholder,
+     * until a non-flat capture lands; its persisted image is
+     * keyed by URL, so a restart still falls back to the
+     * placeholder for it.) A failed capture also returns
+     * false and leaves the dirty flag as it was.
      */
-    fun captureThumbnail() {
-        if (!isLoading) thumbnailDirty = false
+    fun captureThumbnail(site: String = "?"): Boolean {
         try {
             val w = webView.width
             val h = webView.height
-            if (w <= 0 || h <= 0) return
-            val targetW = 360
-            val scale = targetW.toFloat() / w
-            val targetH = (targetW * THUMB_ASPECT).toInt().coerceAtLeast(1)
-            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val scrollX = webView.scrollX
+            val scrollY = webView.scrollY
+            val geo = ThumbnailGeometry.capture(
+                w, h, scrollX, scrollY, THUMB_ASPECT
+            ) ?: return false
+            val bmp = Bitmap.createBitmap(geo.targetW, geo.targetH, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
-            canvas.scale(scale, scale)
+            val matrix = Matrix()
+            matrix.setValues(geo.matrixValues)
+            canvas.concat(matrix)
             webView.draw(canvas)
-            thumbnail = bmp
+            // A failure in the flat-color check itself falls
+            // back to the pre-v0.50.0 behaviour (the capture
+            // counts as settled): the check must never break
+            // the capture it guards.
+            val sampled = runCatching {
+                ThumbnailSampler.sampleGrid(
+                    bmp.width, bmp.height, SAMPLE_STEP, bmp::getPixel
+                )
+            }.getOrNull()
+            val uniform = sampled?.let { ThumbnailSampler.isUniform(it) } == true
+            // Only a capture taken at the page's top may be
+            // persisted (SEN-6): the in-memory image follows
+            // the viewport, but a restored tab reopens at the
+            // top, so the disk image is a top capture or none.
+            val decision = ThumbnailSampler.decide(
+                uniform, isLoading, atTop = ThumbnailSampler.isAtTop(scrollX, scrollY)
+            )
+            if (decision.adopt) thumbnail = bmp
+            if (decision.clearDirty) thumbnailDirty = false
+            if (DebugLog.isEnabled()) {
+                // Isolated for the same reason: instrumentation
+                // (including an Error from allocation under
+                // memory pressure) never reaches the caller.
+                // The distinct / corner counts exist only for
+                // this line, so they are computed only here.
+                runCatching {
+                    val summary = sampled?.let { ThumbnailSampler.summarize(it) }
+                    DebugLog.log(
+                        "thumb",
+                        "capture site=$site scrollY=$scrollY loading=$isLoading " +
+                            "view=${w}x$h distinct=${summary?.distinct} " +
+                            "corner=${summary?.cornerCount}/${summary?.sampleCount} " +
+                            "uniform=$uniform persist=${decision.persist}"
+                    )
+                }
+            }
+            return decision.persist
         } catch (_: Exception) {
             // A missing thumbnail just falls back to the placeholder on the card.
+            return false
         }
     }
 
@@ -2311,6 +2374,18 @@ class BrowserTab(
     companion object {
         /** Tab card thumbnail aspect ratio (height / width), shared by capture and display. */
         const val THUMB_ASPECT = 1.12f
+
+        /**
+         * Grid stride (px) for the flat-color sample of a
+         * capture (about nine thousand samples at the capture
+         * size). 4px is on the order of a line of text's
+         * height at this scale (about 5px), so a sparse page —
+         * a small logo and a few lines on a plain background —
+         * still breaks uniformity; the remaining miss case is
+         * a viewport whose only content is thinner than the
+         * stride and falls between sample rows.
+         */
+        const val SAMPLE_STEP = 4
 
         // The app version never changes within a process, so the
         // PackageManager IPC runs once, not once per tab.

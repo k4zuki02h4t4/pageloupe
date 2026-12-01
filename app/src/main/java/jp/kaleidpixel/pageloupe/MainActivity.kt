@@ -7495,8 +7495,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 // stop's blank — so a capture could only record
                 // the wrong image under that page's name.
                 if (prev.thumbnailDirty && prev.deferredUrl == null) {
-                    prev.captureThumbnail()
-                    persistThumbnail(prev)
+                    if (prev.captureThumbnail("switch")) persistThumbnail(prev)
                 }
             }
             // Background tabs pause their WebView: onPause pauses
@@ -7892,8 +7891,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // page (see the switchTo capture); skip it the
             // same way.
             if (!tab.thumbnailDirty || tab.deferredUrl != null) return@post
-            tab.captureThumbnail()
-            persistThumbnail(tab)
+            if (tab.captureThumbnail("defer")) persistThumbnail(tab)
             refreshSwitcherCard(tab)
         }
     }
@@ -10417,8 +10415,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             visibleTab.deferredUrl == null && !visibleTab.isLoading &&
             visibleTab.thumbnailDirty
         ) {
-            visibleTab.captureThumbnail()
-            persistThumbnail(visibleTab)
+            if (visibleTab.captureThumbnail("pause")) persistThumbnail(visibleTab)
         }
         activityResumed = false
         // Flush the debounced history write (PER-4): the

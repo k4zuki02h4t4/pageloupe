@@ -30,8 +30,8 @@ android {
         applicationId = "jp.kaleidpixel.pageloupe"
         minSdk = 33
         targetSdk = 34
-        versionCode = 123
-        versionName = "0.49.0"
+        versionCode = 124
+        versionName = "0.50.0"
 
         // Only the owner's device ABI ships (docs/dependencies.md):
         // the ML Kit AARs carry four ABIs of native engines, and the
@@ -606,6 +606,8 @@ val unitTestSuites = listOf(
     UnitTestSuite("TabSessionStore", "tests.TabSessionStoreTestKt", true, true),
     UnitTestSuite("QueuedFileWriter", "tests.QueuedFileWriterTestKt", false, false),
     UnitTestSuite("ThumbnailStore", "tests.ThumbnailStoreTestKt", false, true),
+    UnitTestSuite("ThumbnailGeometry", "tests.ThumbnailGeometryTestKt", false, false),
+    UnitTestSuite("ThumbnailSampler", "tests.ThumbnailSamplerTestKt", false, false),
     UnitTestSuite("ConsoleLogRecorderGate", "tests.ConsoleLogRecorderGateTestKt", true, true),
     UnitTestSuite("MenuSpec", "tests.MenuSpecTestKt", false, false),
     UnitTestSuite("ExportSelection", "tests.ExportSelectionTestKt", false, false),
