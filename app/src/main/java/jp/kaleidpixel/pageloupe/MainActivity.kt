@@ -271,6 +271,20 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private var dtSessionEstablished = false
 
     private companion object {
+        /**
+         * Whether this process has already created the
+         * activity once (v0.51.0). A restore with saved state
+         * in a process that has never created it follows a
+         * process death — a fresh launch, where the launch
+         * landing rule applies. A restore in a process that
+         * has is a same-process recreation (a config change
+         * the manifest does not absorb, or the system
+         * destroying the activity while the process lives),
+         * which keeps the tab the user was viewing (owner
+         * decision, 2026-12-01).
+         */
+        var activityCreatedInProcess = false
+
         const val STATE_TAB_URLS = "pageloupe.tabUrls"
         const val STATE_TAB_SECRETS = "pageloupe.tabSecrets"
         const val STATE_TAB_DESKTOPS = "pageloupe.tabDesktops"
@@ -498,6 +512,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         val launchedFromHistory =
             ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         val launchData = launchDataForStart(intent?.dataString, launchedFromHistory)
+        // Captured before the flag is set for this creation:
+        // see activityCreatedInProcess.
+        val firstCreateInProcess = !activityCreatedInProcess
+        activityCreatedInProcess = true
         val restoredUrls = savedInstanceState?.getStringArrayList(STATE_TAB_URLS)
         if (!restoredUrls.isNullOrEmpty()) {
             // The activity was recreated (a config change the
@@ -548,7 +566,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                         if (secret) "" else fileTitles[savableTabUrl(u)] ?: ""
                     )
                 },
-                restoredActive
+                restoredActive,
+                adjustLanding = TabSessionCodec.launchLandingApplies(
+                    bundleRestore = true, firstCreateInProcess = firstCreateInProcess
+                )
             ) { savableTabUrl(it) }
             // getIntent() keeps returning the ORIGINAL launch
             // intent on every recreation. If that intent carries a
@@ -573,9 +594,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             val link = consumeLaunchLink(launchData)
             val opened = link != null && openExternalLink(link)
             if (!opened) {
-                // switchTo loads the active tab's deferred URL.
-                newActive?.let { switchTo(it) }
-                updateTabCount()
+                activateLaunchLanding(newActive)
             }
         } else {
             val session = loadSavedSession()
@@ -590,7 +609,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 // logged out.
                 val newActive = rebuildTabs(
                     session.tabs,
-                    session.activeIndex
+                    session.activeIndex,
+                    adjustLanding = TabSessionCodec.launchLandingApplies(
+                        bundleRestore = false, firstCreateInProcess = firstCreateInProcess
+                    )
                 ) { it }
                 // A launch link on a cold start opens as its own
                 // tab, like a link delivered to a running
@@ -604,8 +626,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 val link = consumeLaunchLink(launchData)
                 val opened = link != null && openExternalLink(link)
                 if (!opened) {
-                    newActive?.let { switchTo(it) }
-                    updateTabCount()
+                    activateLaunchLanding(newActive)
                 }
             } else {
                 val first = newTab()
@@ -643,6 +664,27 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     /**
+     * Activate the tab a launch lands on: the restored
+     * landing from [rebuildTabs] (switchTo loads its
+     * deferred URL), or — when it is null, an all-secret
+     * restore — a fresh normal tab on the home display, so
+     * the activity never ends up with no active tab (owner
+     * decision, v0.51.0). The fresh tab is stated
+     * secret = false: newTab's default would copy the
+     * active tab's secrecy. Like a tab the user opens by
+     * hand, it is not subject to MAX_TABS (that cap guards
+     * automatic creation from links and popups).
+     */
+    private fun activateLaunchLanding(newActive: BrowserTab?) {
+        if (newActive != null) {
+            switchTo(newActive)
+        } else {
+            newTab(secret = false).loadHome()
+        }
+        updateTabCount()
+    }
+
+    /**
      * Rebuild a restored tab set (SEN-18: the one loop both
      * restore paths share). Background tabs are rebuilt but
      * not loaded: loading every tab at once after a process
@@ -653,15 +695,29 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * path re-checks through savableTabUrl; the session
      * file's decode already validated its side). A home or
      * empty URL restores as the home display. Returns the
-     * tab at [activeIndex], coerced into range.
+     * tab to activate. With [adjustLanding] (a launch: a
+     * cold start, or a Bundle restore in a fresh process)
+     * that is the tab a launch lands on (TabSessionCodec
+     * .launchActiveIndex: the saved active tab, or the
+     * newest normal tab when that one is secret), or null
+     * when no restored tab qualifies — an all-secret set,
+     * where the caller opens a fresh normal tab instead.
+     * Without it (a same-process recreation) it is the
+     * saved active tab itself, coerced into range: the
+     * user keeps the tab they were viewing.
      */
     private fun rebuildTabs(
         entries: List<SavedTab>,
         activeIndex: Int,
+        adjustLanding: Boolean,
         checkedUrl: (String) -> String
     ): BrowserTab? {
         if (entries.isEmpty()) return null
-        val active = activeIndex.coerceIn(0, entries.size - 1)
+        val active = if (adjustLanding) {
+            TabSessionCodec.launchActiveIndex(entries, activeIndex)
+        } else {
+            activeIndex.coerceIn(0, entries.size - 1)
+        }
         var newActive: BrowserTab? = null
         withRestoringTabs {
             for ((i, e) in entries.withIndex()) {

@@ -305,6 +305,86 @@ fun main() {
         !TabSessionCodec.isCorruptDocument("""{"v":1,"tabs":[]}""")
     )
 
+    // The launch landing (v0.51.0): a launch never lands on
+    // a secret tab. A normal saved active stays; a secret
+    // saved active yields to the newest (last) normal tab;
+    // an all-secret list yields -1 (the caller opens a
+    // fresh normal tab).
+    fun tab(secret: Boolean) =
+        SavedTab("https://x.example/", secret = secret, desktop = false)
+    check(
+        "launch landing: normal active stays",
+        TabSessionCodec.launchActiveIndex(listOf(tab(false), tab(true)), 0) == 0
+    )
+    check(
+        "launch landing: secret active yields to the last normal tab",
+        TabSessionCodec.launchActiveIndex(
+            listOf(tab(false), tab(true), tab(false), tab(true)), 3
+        ) == 2
+    )
+    check(
+        "launch landing: secret active with the only normal tab before it",
+        TabSessionCodec.launchActiveIndex(listOf(tab(false), tab(true)), 1) == 0
+    )
+    check(
+        "launch landing: all-secret yields -1",
+        TabSessionCodec.launchActiveIndex(listOf(tab(true), tab(true)), 1) == -1
+    )
+    check(
+        "launch landing: a single secret tab yields -1",
+        TabSessionCodec.launchActiveIndex(listOf(tab(true)), 0) == -1
+    )
+    check(
+        "launch landing: a single normal tab stays",
+        TabSessionCodec.launchActiveIndex(listOf(tab(false)), 0) == 0
+    )
+    check(
+        "launch landing: an out-of-range active is coerced before the rule",
+        TabSessionCodec.launchActiveIndex(listOf(tab(false), tab(true)), 99) == 0
+    )
+    check(
+        "launch landing: the last normal tab wins, not the nearest one",
+        TabSessionCodec.launchActiveIndex(
+            listOf(tab(true), tab(false), tab(true), tab(false)), 0
+        ) == 3
+    )
+    check(
+        "launch landing: a negative active is coerced before the rule",
+        TabSessionCodec.launchActiveIndex(listOf(tab(true), tab(false)), -5) == 1
+    )
+    check(
+        "launch landing: an empty list yields -1",
+        TabSessionCodec.launchActiveIndex(emptyList(), 0) == -1
+    )
+
+    // Whether the rule applies at all (v0.51.0): only at a
+    // launch. A cold start always is one; a Bundle restore
+    // only when the process itself is fresh.
+    check(
+        "landing applies: a cold start in a fresh process",
+        TabSessionCodec.launchLandingApplies(
+            bundleRestore = false, firstCreateInProcess = true
+        )
+    )
+    check(
+        "landing applies: a cold start in a lived-in process (finish + relaunch)",
+        TabSessionCodec.launchLandingApplies(
+            bundleRestore = false, firstCreateInProcess = false
+        )
+    )
+    check(
+        "landing applies: a Bundle restore in a fresh process (process death)",
+        TabSessionCodec.launchLandingApplies(
+            bundleRestore = true, firstCreateInProcess = true
+        )
+    )
+    check(
+        "landing does not apply: a Bundle restore in the same process (recreation)",
+        !TabSessionCodec.launchLandingApplies(
+            bundleRestore = true, firstCreateInProcess = false
+        )
+    )
+
     if (failures > 0) {
         println("TabSessionStoreTest: $failures of $checks checks FAILED")
         kotlin.system.exitProcess(1)

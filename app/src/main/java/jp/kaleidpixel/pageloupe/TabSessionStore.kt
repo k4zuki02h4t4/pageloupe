@@ -226,6 +226,42 @@ object TabSessionCodec {
     }
 
     /**
+     * Which restored tab a launch lands on (owner decision,
+     * 2026-12-01, v0.51.0): never a secret tab. When the
+     * saved active tab is secret, the newest normal tab —
+     * the last normal one in tab order — takes its place.
+     * The secret tabs themselves stay in the list, untouched;
+     * only the landing changes. Returns -1 when no tab
+     * qualifies (an all-secret list, or an empty one): the
+     * caller then opens a fresh normal tab instead of
+     * activating a restored one.
+     */
+    fun launchActiveIndex(tabs: List<SavedTab>, activeIndex: Int): Int {
+        if (tabs.isEmpty()) return -1
+        val active = activeIndex.coerceIn(0, tabs.size - 1)
+        if (!tabs[active].secret) return active
+        return tabs.indexOfLast { !it.secret }
+    }
+
+    /**
+     * Whether the launch landing rule ([launchActiveIndex])
+     * applies to a restore at all (owner decision,
+     * 2026-12-01, v0.51.0): only at a launch. [bundleRestore]
+     * says the tab set came from the Bundle; a restore
+     * through the session file is always a launch — including
+     * the rare saved state that carries no tab URLs and so
+     * falls back to the session file even in a lived-in
+     * process. A Bundle restore is a launch only when the
+     * process itself is fresh ([firstCreateInProcess]) — a
+     * restart after the process died. A same-process
+     * recreation (a config change, or the system destroying
+     * the activity while the process lives) is not a launch:
+     * the user keeps the tab they were viewing.
+     */
+    fun launchLandingApplies(bundleRestore: Boolean, firstCreateInProcess: Boolean): Boolean =
+        !bundleRestore || firstCreateInProcess
+
+    /**
      * Whether [json] is corrupt AT THE ROOT (not a JSON
      * object, a format version this build does not write,
      * or no tabs array) — as opposed to a well-formed
