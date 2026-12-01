@@ -26,6 +26,15 @@
          either outside a page's granted request. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Declared so pages can be granted geolocation after
+         the in-app per-site confirmation and the runtime
+         prompt (v0.54.0). Both are declared (owner decision):
+         the OS prompt then offers its precise / approximate
+         choice, and either grant satisfies a site approval.
+         The app itself never reads the device's location
+         outside a page's granted request. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <!-- No app code uses this directly, but Chromium's media stack
          requires the embedder to hold it (together with RECORD_AUDIO)
          for WebRTC audio capture: without it, Chromium finds no

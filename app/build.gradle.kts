@@ -30,8 +30,8 @@ android {
         applicationId = "jp.kaleidpixel.pageloupe"
         minSdk = 33
         targetSdk = 34
-        versionCode = 128
-        versionName = "0.53.1"
+        versionCode = 129
+        versionName = "0.54.0"
 
         // Only the owner's device ABI ships (docs/dependencies.md):
         // the ML Kit AARs carry four ABIs of native engines, and the
@@ -797,6 +797,7 @@ val verifyBackupRules = tasks.register<Exec>("verifyBackupRules") {
         file("src/main/java/jp/kaleidpixel/pageloupe/Settings.kt"),
         file("src/main/java/jp/kaleidpixel/pageloupe/AtomicFileWrite.kt"),
         file("src/main/java/jp/kaleidpixel/pageloupe/AdBlockStore.kt"),
+        file("src/main/java/jp/kaleidpixel/pageloupe/SitePermissionStore.kt"),
     )
 }
 val verifyBackupRulesSelfTest = tasks.register<Exec>("verifyBackupRulesSelfTest") {

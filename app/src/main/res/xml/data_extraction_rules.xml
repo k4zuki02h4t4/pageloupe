@@ -53,6 +53,29 @@
         <exclude domain="external" path="console-logs/" />
         <!-- The app's settings (export folder URI, debug flag). -->
         <exclude domain="sharedpref" path="pageloupe_settings.xml" />
+        <!-- The remembered site permission answers (v0.54.0):
+             a browsing-history-like list of origins plus
+             standing camera/microphone grants. They must not
+             migrate to another device, where the grants would
+             silently hold for a user who never gave them
+             there. -->
+        <exclude domain="sharedpref" path="site_permissions.xml" />
+        <!-- The WebView's own per-profile preferences: the
+             retained GEOLOCATION answers live here, not in
+             app_webview/ — Chromium's AwGeolocationPermissions
+             stores them in the profile's SharedPreferences
+             (keys prefixed "AwGeolocationPermissions%"), and
+             the default profile's file is
+             WebViewProfilePrefsDefault.xml (v0.54.0 review
+             SEC-R2-2, confirmed against the Chromium source).
+             WebViewChromiumPrefs.xml is the legacy global
+             store those answers migrate FROM on old installs.
+             Named (secret generation) profiles' files have
+             per-generation names and cannot be listed; they
+             hold no retained answers by construction (secret
+             answers never retain). -->
+        <exclude domain="sharedpref" path="WebViewProfilePrefsDefault.xml" />
+        <exclude domain="sharedpref" path="WebViewChromiumPrefs.xml" />
         <!-- The ML Kit datatransport event store (SEC-10):
              it can hold translation language codes, including
              from secret tabs, and gets the same exclusion on
@@ -82,6 +105,9 @@
         <exclude domain="external" path="logs/" />
         <exclude domain="external" path="console-logs/" />
         <exclude domain="sharedpref" path="pageloupe_settings.xml" />
+        <exclude domain="sharedpref" path="site_permissions.xml" />
+        <exclude domain="sharedpref" path="WebViewProfilePrefsDefault.xml" />
+        <exclude domain="sharedpref" path="WebViewChromiumPrefs.xml" />
         <exclude domain="database" path="com.google.android.datatransport.events" />
         <exclude domain="database" path="com.google.android.datatransport.events-journal" />
         <exclude domain="database" path="com.google.android.datatransport.events-wal" />

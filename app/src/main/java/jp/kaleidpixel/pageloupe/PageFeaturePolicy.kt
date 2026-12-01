@@ -19,6 +19,36 @@ object PageFeaturePolicy {
     const val PERMISSION_CAMERA = "android.permission.CAMERA"
     const val PERMISSION_RECORD_AUDIO = "android.permission.RECORD_AUDIO"
 
+    // Android runtime permissions a page geolocation grant
+    // needs. Both are declared (owner decision, v0.54.0): the
+    // OS prompt then offers the user its own precise /
+    // approximate choice, and either grant satisfies a site
+    // approval — the page receives whatever precision the OS
+    // grant carries.
+    const val PERMISSION_ACCESS_FINE_LOCATION = "android.permission.ACCESS_FINE_LOCATION"
+    const val PERMISSION_ACCESS_COARSE_LOCATION = "android.permission.ACCESS_COARSE_LOCATION"
+
+    /** The location permissions to ask the OS for, in request
+     * order: fine first, so the pair is requested together and
+     * the OS can offer its approximate-only alternative. */
+    val LOCATION_PERMISSIONS: List<String> =
+        listOf(PERMISSION_ACCESS_FINE_LOCATION, PERMISSION_ACCESS_COARSE_LOCATION)
+
+    /** Whether [granted] (the OS grant state) satisfies a site
+     * geolocation approval: either location permission is
+     * enough, the granted one deciding the precision. */
+    fun locationOsGranted(granted: Set<String>): Boolean =
+        PERMISSION_ACCESS_FINE_LOCATION in granted ||
+            PERMISSION_ACCESS_COARSE_LOCATION in granted
+
+    /** The location permissions in [granted]'s complement:
+     * what an OS request for a site-approved geolocation
+     * prompt still has to ask for. Both are requested while
+     * neither is held (the OS may answer with coarse only);
+     * once either is held nothing is requested. */
+    fun missingLocationPermissions(granted: Set<String>): List<String> =
+        if (locationOsGranted(granted)) emptyList() else LOCATION_PERMISSIONS
+
     /**
      * The one normalized form of a download URL, or null when it
      * is not downloadable: trimmed, with the scheme lowercased.
@@ -511,6 +541,197 @@ object PageFeaturePolicy {
      */
     fun missingPermissions(grantable: List<String>, granted: Set<String>): List<String> =
         androidPermissionsFor(grantable).filter { it !in granted }
+
+    /**
+     * The canonical key a remembered site permission is stored
+     * and listed under: "scheme://host[:port]" with the scheme
+     * and host lowercased and a default port (80 for http, 443
+     * for https) dropped. The two permission callbacks do not
+     * spell an origin the same way — a capture request's origin
+     * arrives as a Uri ("https://example.com:443/") and a
+     * geolocation origin as a bare origin string
+     * ("https://example.com") — and the store, the retained
+     * geolocation decisions and the settings list must all mean
+     * the SAME origin by one key, so every reader and writer
+     * normalizes through here. Null for anything that is not an
+     * http(s) origin: no key, no record, no prompt — the same
+     * fail-closed posture as [refererOrigin] (backslash and
+     * invisible code points refuse the authority outright, and
+     * userinfo is dropped as credentials, never part of an
+     * origin).
+     */
+    fun permissionOrigin(raw: String?): String? {
+        if (raw == null) return null
+        val u = raw.trim()
+        val schemeEnd = u.indexOf("://")
+        if (schemeEnd <= 0) return null
+        val scheme = u.substring(0, schemeEnd).lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val rest = u.substring(schemeEnd + 3)
+        val authority = rest.takeWhile { it != '/' && it != '?' && it != '#' }
+        if (authority.codePoints()
+                .anyMatch { it == '\\'.code || isInvisibleCodePoint(it) }
+        ) {
+            return null
+        }
+        val hostPort = authority.substringAfterLast('@')
+        if (hostPort.isEmpty()) return null
+        // Split host and port: an [IPv6] literal keeps its
+        // brackets, and only a trailing :digits is a port.
+        val host: String
+        val port: Int?
+        if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close < 0) return null
+            host = hostPort.substring(0, close + 1)
+            val tail = hostPort.substring(close + 1)
+            port = when {
+                tail.isEmpty() -> null
+                tail.startsWith(":") -> tail.substring(1).toIntOrNull() ?: return null
+                else -> return null
+            }
+        } else {
+            val colon = hostPort.lastIndexOf(':')
+            if (colon >= 0) {
+                host = hostPort.substring(0, colon)
+                port = hostPort.substring(colon + 1).toIntOrNull() ?: return null
+            } else {
+                host = hostPort
+                port = null
+            }
+        }
+        if (host.isEmpty()) return null
+        if (port != null && port !in 0..65535) return null
+        // One key per site: a trailing dot names the same
+        // host, and a host carrying a space or a percent
+        // escape is not a host Chromium would spell (v0.54.0
+        // review SEN-7).
+        val cleanHost: String
+        if (host.startsWith("[")) {
+            cleanHost = host
+        } else {
+            if (host.any { it == ' ' || it == '%' }) return null
+            cleanHost = host.removeSuffix(".")
+            if (cleanHost.isEmpty()) return null
+        }
+        val defaultPort = if (scheme == "http") 80 else 443
+        val portPart = if (port == null || port == defaultPort) "" else ":$port"
+        return scheme + "://" + cleanHost.lowercase() + portPart
+    }
+
+    /**
+     * What the browser remembers about one origin's capture
+     * (camera / microphone) decisions (owner decision,
+     * v0.54.0: site permissions are remembered per origin —
+     * model B). Only ever recorded for normal tabs; a secret
+     * tab's answers are never written and never read. A
+     * resource sits in at most one of the two sets: the latest
+     * answer wins.
+     */
+    data class CaptureRecord(
+        val granted: Set<String> = emptySet(),
+        val denied: Set<String> = emptySet(),
+    )
+
+    /** The decision for a new capture request, from the
+     * remembered [CaptureRecord] and the request's grantable
+     * resources. */
+    sealed interface CaptureDecision {
+        /** Every grantable resource is remembered granted:
+         * no site prompt; the OS grant state alone decides.
+         * [resources] is the full grantable list, carried so
+         * the grant that answers the request is composed
+         * HERE, in the tested policy, never re-derived by a
+         * caller (v0.54.0 review SEN-4). */
+        data class Granted(val resources: List<String>) : CaptureDecision
+
+        /** Every grantable resource is remembered, and at
+         * least one of them denied: refuse without a prompt.
+         * The page is told no, exactly as a fresh refusal
+         * would tell it. */
+        object Denied : CaptureDecision
+
+        /** Prompt for [toAsk] (the resources with no
+         * remembered answer). [alreadyGranted] are remembered
+         * granted and ride along when the prompt approves:
+         * the grant answers the whole request, not just the
+         * part that was asked about aloud. A remembered-denied
+         * resource is in neither list and stays ungranted. */
+        data class Prompt(
+            val toAsk: List<String>,
+            val alreadyGranted: List<String>,
+        ) : CaptureDecision {
+            /** What an approval grants: the remembered
+             * grants ride along, the asked-about resources
+             * join them, and a remembered-denied resource is
+             * in neither list — the composition the whole
+             * remembered-refusal invariant stands on, pinned
+             * by the unit tests (SEN-4). */
+            val grantOnApproval: List<String> get() = alreadyGranted + toAsk
+        }
+    }
+
+    fun captureDecision(record: CaptureRecord?, grantable: List<String>): CaptureDecision {
+        val granted = record?.granted ?: emptySet()
+        val denied = record?.denied ?: emptySet()
+        val alreadyGranted = grantable.filter { it in granted }
+        val toAsk = grantable.filter { it !in granted && it !in denied }
+        return when {
+            toAsk.isNotEmpty() -> CaptureDecision.Prompt(toAsk, alreadyGranted)
+            alreadyGranted.size == grantable.size -> CaptureDecision.Granted(grantable)
+            else -> CaptureDecision.Denied
+        }
+    }
+
+    /** How the user answered a site permission prompt. The
+     * two permission flows (capture, geolocation) share this
+     * one side-effect table — whether the answer suppresses
+     * re-prompts on the tab, and whether it is recorded —
+     * because the table written twice by hand is how the two
+     * flows drifted apart once already (v0.54.0 review
+     * SEN-R2-1 / SEC-R2-1). The APPROVED value completes the
+     * truth table the tests pin; the approval paths record
+     * through recordApproval / the entry's retainAnswers and
+     * never suppress, which the table states as
+     * sitePromptSuppresses(APPROVED) = false rather than
+     * leaving the value unexamined (SEN-R3-5). */
+    enum class SitePromptAnswer { APPROVED, REFUSED, CANCELLED }
+
+    /** Whether [answer] suppresses further permission
+     * prompts on the tab until an explicit navigation: a
+     * refusal and a cancel both do (the user said no, or
+     * walked away from the question — either way the page
+     * must not be able to re-raise the dialog in a loop); an
+     * approval does not. */
+    fun sitePromptSuppresses(answer: SitePromptAnswer): Boolean =
+        answer != SitePromptAnswer.APPROVED
+
+    /** Whether [answer] is recorded as the origin's refusal:
+     * only an explicit refusal. A cancel records nothing —
+     * it is the absence of an answer, not a no (SEN-3) —
+     * and an approval records an approval, not a refusal. */
+    fun sitePromptRecordsRefusal(answer: SitePromptAnswer): Boolean =
+        answer == SitePromptAnswer.REFUSED
+
+    /** The record after the user approved [approved] (the
+     * prompted subset): those resources move to granted, out
+     * of denied. */
+    fun recordApproval(record: CaptureRecord?, approved: Collection<String>): CaptureRecord =
+        CaptureRecord(
+            granted = (record?.granted ?: emptySet()) + approved,
+            denied = (record?.denied ?: emptySet()) - approved.toSet(),
+        )
+
+    /** The record after the user refused [refused] at the
+     * site prompt: those resources move to denied, out of
+     * granted. An OS-dialog refusal is NOT recorded here —
+     * the site was approved; only the OS said no, and the
+     * remembered site answer must survive it. */
+    fun recordRefusal(record: CaptureRecord?, refused: Collection<String>): CaptureRecord =
+        CaptureRecord(
+            granted = (record?.granted ?: emptySet()) - refused.toSet(),
+            denied = (record?.denied ?: emptySet()) + refused,
+        )
 
     /** What a popup window's navigation means for the browser. */
     enum class PopupAction {

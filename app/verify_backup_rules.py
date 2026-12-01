@@ -22,6 +22,15 @@ Checks (fail closed; every problem is reported):
      AtomicFileWrite.kt and MainActivity.kt);
    - the settings preferences file (Settings' PREFS name
      plus ".xml") under the sharedpref domain;
+   - the site-permissions preferences file
+     (SitePermissionStore's PREFS name plus ".xml") under
+     the sharedpref domain: remembered permission grants
+     must not migrate to a device whose user never gave
+     them (v0.54.0);
+   - the WebView profile preference files (names pinned
+     here: they are Chromium's) under the sharedpref
+     domain: the default profile's file holds the retained
+     geolocation answers (SEC-R2-2);
    - the ML Kit datatransport database and its -journal /
      -wal / -shm side files under the database domain
      (names pinned here: they are the library's, not ours);
@@ -31,7 +40,7 @@ Checks (fail closed; every problem is reported):
      not carry (ad-block review SEN-13).
 
 Usage:
-    verify_backup_rules.py RULES_XML MAINACTIVITY_KT SETTINGS_KT ATOMIC_KT ADBLOCKSTORE_KT
+    verify_backup_rules.py RULES_XML MAINACTIVITY_KT SETTINGS_KT ATOMIC_KT ADBLOCKSTORE_KT SITEPERMISSIONSTORE_KT
     verify_backup_rules.py --selftest
 """
 
@@ -47,11 +56,23 @@ DATABASE_NAMES = [
     "com.google.android.datatransport.events-shm",
 ]
 
+# The WebView's own profile preference files (names pinned
+# here: they are Chromium's, not ours). The default
+# profile's file holds the retained geolocation answers
+# (AwGeolocationPermissions stores them in the profile's
+# SharedPreferences); the legacy global file is the store
+# those answers migrate from on old installs (v0.54.0
+# review SEC-R2-2).
+WEBVIEW_PREFS_FILES = [
+    "WebViewProfilePrefsDefault.xml",
+    "WebViewChromiumPrefs.xml",
+]
+
 STATE_CONSTANTS = ["HISTORY_FILE_NAME", "TAB_SESSION_FILE_NAME", "BOOKMARKS_FILE_NAME"]
 
 
 def derive_requirements(main_activity: str, settings: str, atomic: str,
-                        adblock_store: str):
+                        adblock_store: str, site_permissions: str):
     """Read the names the rules must cover out of the sources.
 
     Returns (required, problems): required is a set of
@@ -89,8 +110,17 @@ def derive_requirements(main_activity: str, settings: str, atomic: str,
     else:
         problems.append("Settings.kt: PREFS not found")
 
+    m = re.search(r'PREFS\s*=\s*"([^"]+)"', site_permissions)
+    if m:
+        required.add(("sharedpref", m.group(1) + ".xml"))
+    else:
+        problems.append("SitePermissionStore.kt: PREFS not found")
+
     for name in DATABASE_NAMES:
         required.add(("database", name))
+
+    for name in WEBVIEW_PREFS_FILES:
+        required.add(("sharedpref", name))
 
     m = re.search(r'File\(ctx\.filesDir,\s*"([^"]+)"\)', adblock_store)
     if m:
@@ -122,10 +152,10 @@ def parse_sections(rules_xml: str):
 
 
 def check(rules_xml: str, main_activity: str, settings: str, atomic: str,
-          adblock_store: str):
+          adblock_store: str, site_permissions: str):
     """All problems with the given sources (empty = pass)."""
     required, problems = derive_requirements(
-        main_activity, settings, atomic, adblock_store)
+        main_activity, settings, atomic, adblock_store, site_permissions)
     try:
         sections = parse_sections(rules_xml)
     except (ET.ParseError, ValueError) as e:
@@ -147,13 +177,15 @@ def check(rules_xml: str, main_activity: str, settings: str, atomic: str,
 
 
 def run(rules_path: Path, main_path: Path, settings_path: Path,
-        atomic_path: Path, adblock_path: Path) -> int:
+        atomic_path: Path, adblock_path: Path,
+        site_permissions_path: Path) -> int:
     problems = check(
         rules_path.read_text(encoding="utf-8"),
         main_path.read_text(encoding="utf-8"),
         settings_path.read_text(encoding="utf-8"),
         atomic_path.read_text(encoding="utf-8"),
         adblock_path.read_text(encoding="utf-8"),
+        site_permissions_path.read_text(encoding="utf-8"),
     )
     if problems:
         for p in problems:
@@ -175,6 +207,7 @@ const val BOOKMARKS_FILE_NAME = "bookmarks.json"
 val target = java.io.File(file.parentFile, file.name + ".corrupt")
 """
 FAKE_SETTINGS = 'private const val PREFS = "pageloupe_settings"'
+FAKE_SITE_PERMISSIONS = 'private const val PREFS = "site_permissions"'
 FAKE_ATOMIC = 'val tmp = File(target.parentFile, target.name + ".tmp")'
 FAKE_ADBLOCK = 'private fun dir(ctx: Context): File = File(ctx.filesDir, "adblock")'
 
@@ -193,13 +226,16 @@ def fake_rules(excludes):
 
 def selftest() -> int:
     required, problems = derive_requirements(
-        FAKE_MAIN, FAKE_SETTINGS, FAKE_ATOMIC, FAKE_ADBLOCK)
+        FAKE_MAIN, FAKE_SETTINGS, FAKE_ATOMIC, FAKE_ADBLOCK,
+        FAKE_SITE_PERMISSIONS)
     assert not problems, problems
     cases = []
 
     def case(name, rules, main=FAKE_MAIN, settings=FAKE_SETTINGS,
-             atomic=FAKE_ATOMIC, adblock=FAKE_ADBLOCK, expect_ok=True):
-        cases.append((name, rules, main, settings, atomic, adblock, expect_ok))
+             atomic=FAKE_ATOMIC, adblock=FAKE_ADBLOCK,
+             site_permissions=FAKE_SITE_PERMISSIONS, expect_ok=True):
+        cases.append((name, rules, main, settings, atomic, adblock,
+                      site_permissions, expect_ok))
 
     case("complete rules pass", fake_rules(sorted(required)))
     case(
@@ -215,6 +251,23 @@ def selftest() -> int:
     case(
         "a missing sharedpref exclusion fails",
         fake_rules(sorted(required - {("sharedpref", "pageloupe_settings.xml")})),
+        expect_ok=False,
+    )
+    case(
+        "a missing site-permissions exclusion fails",
+        fake_rules(sorted(required - {("sharedpref", "site_permissions.xml")})),
+        expect_ok=False,
+    )
+    case(
+        "an underivable site-permissions name fails closed",
+        fake_rules(sorted(required)),
+        site_permissions="object SitePermissionStore {}",
+        expect_ok=False,
+    )
+    case(
+        "a missing WebView profile prefs exclusion fails",
+        fake_rules(sorted(
+            required - {("sharedpref", "WebViewProfilePrefsDefault.xml")})),
         expect_ok=False,
     )
     case(
@@ -263,8 +316,8 @@ def selftest() -> int:
     )
 
     failures = 0
-    for name, rules, main, settings, atomic, adblock, expect_ok in cases:
-        got = check(rules, main, settings, atomic, adblock)
+    for name, rules, main, settings, atomic, adblock, site_permissions, expect_ok in cases:
+        got = check(rules, main, settings, atomic, adblock, site_permissions)
         ok = not got
         if ok != expect_ok:
             failures += 1
@@ -281,7 +334,7 @@ def selftest() -> int:
 def main(argv):
     if argv == ["--selftest"]:
         return selftest()
-    if len(argv) != 5:
+    if len(argv) != 6:
         print(__doc__)
         return 2
     return run(*(Path(a) for a in argv))

@@ -134,6 +134,35 @@ class BrowserTab(
          */
         fun onPermissionRequestCanceled(tab: BrowserTab, request: PermissionRequest)
 
+        /**
+         * The page asked for its geolocation
+         * (navigator.geolocation). The implementation confirms
+         * with the user as needed and must answer [callback]
+         * exactly once: invoke(origin, allow, retain), where
+         * retain asks the WebView to remember the answer for
+         * the origin in this tab's profile. Remembered answers
+         * are a normal-tab privilege: for a secret tab the
+         * implementation always answers with retain = false
+         * (see MainActivity's geolocation flow).
+         */
+        fun onGeolocationPermissionsShowPrompt(
+            tab: BrowserTab,
+            origin: String,
+            callback: GeolocationPermissions.Callback
+        )
+
+        /**
+         * The WebView hid the geolocation prompt itself (the
+         * requesting frame navigated or went away): the
+         * geolocation twin of [onPermissionRequestCanceled].
+         * The implementation drops any pending prompt for the
+         * tab WITHOUT answering its callback — the request no
+         * longer exists, and answering it would hand the
+         * answer (possibly a remembered one) to a context the
+         * user is no longer looking at.
+         */
+        fun onGeolocationPermissionsHidePrompt(tab: BrowserTab)
+
         /** The page entered HTML5 fullscreen (a video, usually). */
         fun onShowCustomView(
             tab: BrowserTab,
@@ -494,6 +523,15 @@ class BrowserTab(
     var permissionWebViewCancels: Int = 0
 
     /**
+     * The geolocation twin of [permissionWebViewCancels]: how
+     * often the WebView itself hid this tab's geolocation
+     * prompt while it was up. Counted separately because the
+     * two callbacks are independent, suppressed by the same
+     * rule.
+     */
+    var geolocationWebViewCancels: Int = 0
+
+    /**
      * A camera/microphone capture was granted to this tab's
      * current document (SEN-382): set by the listener at
      * grant time, cleared only when the document is actually
@@ -694,6 +732,7 @@ class BrowserTab(
         downloadPromptSuppressed = false
         permissionPromptSuppressed = false
         permissionWebViewCancels = 0
+        geolocationWebViewCancels = 0
         userNavArmed = true
     }
 
@@ -1977,13 +2016,19 @@ class BrowserTab(
                 origin: String,
                 callback: android.webkit.GeolocationPermissions.Callback
             ) {
-                // The app declares no location permission, so
-                // the answer is always no — stated explicitly,
-                // as the popup probe's client already does
-                // (run-3 hardening): the framework's default
-                // of simply never answering would leave the
-                // page waiting and the refusal implicit.
-                callback.invoke(origin, false, false)
+                // Geolocation is a real, grantable feature
+                // since v0.54.0: the listener runs the same
+                // confirm-then-OS-permission flow as capture
+                // requests and answers the callback exactly
+                // once. (The popup probe's client still refuses
+                // inline: a probe never prompts.)
+                listener.onGeolocationPermissionsShowPrompt(
+                    this@BrowserTab, origin, callback
+                )
+            }
+
+            override fun onGeolocationPermissionsHidePrompt() {
+                listener.onGeolocationPermissionsHidePrompt(this@BrowserTab)
             }
 
             override fun onShowCustomView(

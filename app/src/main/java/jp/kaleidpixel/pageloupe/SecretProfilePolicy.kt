@@ -89,4 +89,77 @@ object SecretProfilePolicy {
      */
     fun shouldWipeAfterSecretClose(closedWasSecret: Boolean, remainingSecretTabs: Int): Boolean =
         closedWasSecret && remainingSecretTabs <= 0
+
+    /**
+     * The stages of an in-place clear of one profile, reported
+     * apart (extracted from SecretProfile so the completion
+     * rule is JVM-pinnable — SEN-R2-4, done with the v0.54.0
+     * geolocation stage). The erasure bookkeeping retires a
+     * name only when EVERY stage ran: a name whose storage was
+     * cleared but whose retained permissions survived is not
+     * erased, and treating it as such would drop the pending
+     * retry that finishes it.
+     */
+    data class InPlaceClearStages(
+        val storageCleared: Boolean,
+        val cacheRequested: Boolean,
+        val permissionsCleared: Boolean,
+    ) {
+        /** Every stage ran: the notion of "the clear
+         * completed" the pending-erasure bookkeeping retires
+         * names on. */
+        val completed: Boolean
+            get() = storageCleared && cacheRequested && permissionsCleared
+
+        companion object {
+            /** The profile is absent: there was nothing to
+             * erase, which counts as completed. */
+            val NOTHING_TO_ERASE = InPlaceClearStages(
+                storageCleared = true, cacheRequested = true, permissionsCleared = true,
+            )
+
+            /** The profile could not even be read: no stage
+             * ran, and none may be reported as run. */
+            val UNREADABLE = InPlaceClearStages(
+                storageCleared = false, cacheRequested = false, permissionsCleared = false,
+            )
+        }
+    }
+
+    /**
+     * The two signals an erasure entry point reports to its
+     * caller (the clear-data flow is the one that needs both).
+     * [cacheHandled]: the profile is gone or its HTTP cache
+     * clear was requested — the promise the cache category
+     * relies on to not skip a clear that never ran.
+     * [completed]: the erasure fully ran — the promise the
+     * cookies category relies on when it reports success or
+     * failure to the user. The pending-erasure retries fold
+     * into [completed] through [ofStages] / [ofSweep]: an
+     * entry point that left a retired name unfinished has not
+     * completed, however its own current-generation work went.
+     */
+    data class ErasureOutcome(
+        val cacheHandled: Boolean,
+        val completed: Boolean,
+    ) {
+        companion object {
+            /** The result when the current generation was
+             * cleared in place: cacheHandled reads the cache
+             * stage alone, completed requires every stage AND
+             * the pending retries. */
+            fun ofStages(pendingDone: Boolean, stages: InPlaceClearStages): ErasureOutcome =
+                ErasureOutcome(
+                    cacheHandled = stages.cacheRequested,
+                    completed = stages.completed && pendingDone,
+                )
+
+            /** The result when there was no current generation
+             * to clear (a sweep ran, or nothing existed): the
+             * cache promise is vacuous, and completed is the
+             * pending retries' alone. */
+            fun ofSweep(pendingDone: Boolean): ErasureOutcome =
+                ErasureOutcome(cacheHandled = true, completed = pendingDone)
+        }
+    }
 }

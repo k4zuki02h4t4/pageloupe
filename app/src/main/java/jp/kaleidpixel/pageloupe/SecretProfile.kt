@@ -45,9 +45,10 @@ import java.security.SecureRandom
  * [clearCurrentInPlaceOutcome]), so the
  * erasure does not depend on a single posted pass running. A
  * name leaves the pending set when a delete is accepted for it
- * or its in-place clear completes BOTH stages (storage and
- * cache — the stricter of the two signals [clearInPlaceStages]
- * reports); a stage that did not run keeps it pending for the
+ * or its in-place clear completes EVERY stage (storage, cache
+ * and permissions — the stricter of the signals
+ * [clearInPlaceStages] reports); a stage that did not run
+ * keeps it pending for the
  * next wipe. Retiring never happens while a secret tab is
  * alive, so every live secret tab is on the current generation.
  *
@@ -171,7 +172,7 @@ object SecretProfile {
     /** Drop [name] from the pending-erasure set. Callers pass a
      * name only when its erasure is complete under the one rule
      * the whole bookkeeping uses: a delete was accepted, or the
-     * in-place clear completed BOTH stages. */
+     * in-place clear completed EVERY stage. */
     fun forgetPendingErasure(name: String) {
         pendingErasureNames.remove(name)
     }
@@ -180,7 +181,7 @@ object SecretProfile {
      * Retry the erasure of every pending name: delete where
      * possible, the in-place clear where not. A name leaves the
      * set only when its erasure actually ran — a delete was
-     * accepted, or the in-place clear completed both stages; a
+     * accepted, or the in-place clear completed every stage; a
      * stage that did not run keeps the name pending
      * for the next wipe instead of silently dropping the
      * responsibility. Returns the names this pass processed, so
@@ -323,17 +324,10 @@ object SecretProfile {
         }
     }
 
-    /**
-     * The two signals an erasure reports, for the clear-data
-     * flow — the one caller that needs both. [cacheHandled]:
-     * the profile is gone or its HTTP cache clear was requested,
-     * the promise the cache category relies on to not skip a
-     * clear that never ran. [completed]: the erasure fully ran
-     * (a delete was accepted, or both in-place stages
-     * succeeded), the promise the cookies category relies on
-     * when it reports success or failure to the user.
-     */
-    data class EraseOutcome(val cacheHandled: Boolean, val completed: Boolean)
+    // The two signals an erasure reports live in
+    // SecretProfilePolicy.ErasureOutcome (extracted with the
+    // stage model, SEN-R2-4): the framework calls stay here,
+    // the completion arithmetic is pure and JVM-pinned.
 
     /**
      * Erase what can be erased from the CURRENT generation while
@@ -343,60 +337,51 @@ object SecretProfile {
      * retried first, under the same contract as [wipeOutcome]:
      * pending names carry no live tab, so retrying them here
      * neither advances a generation nor touches the current
-     * one, and [EraseOutcome.completed] covers their retries
+     * one, and [SecretProfilePolicy.ErasureOutcome.completed] covers their retries
      * too — an incomplete one is not reported as success. With
      * no generation chosen there is nothing current to erase,
      * and cacheHandled is true.
      */
-    fun clearCurrentInPlaceOutcome(context: Context, reason: String): EraseOutcome {
+    fun clearCurrentInPlaceOutcome(
+        context: Context, reason: String
+    ): SecretProfilePolicy.ErasureOutcome {
         erasePendingErasures(context, reason)
         val pendingDone = pendingErasureNames.isEmpty()
         val name = peekProfileName()
-            ?: return EraseOutcome(cacheHandled = true, completed = pendingDone)
+            ?: return SecretProfilePolicy.ErasureOutcome.ofSweep(pendingDone)
         val outcome = clearInPlaceStages(context, name, reason)
-        return EraseOutcome(
-            cacheHandled = outcome.cacheRequested,
-            completed = outcome.completed && pendingDone
-        )
-    }
-
-    /** The two stages of an in-place clear, reported apart:
-     * [EraseOutcome.cacheHandled] reads [ClearOutcome.cacheRequested],
-     * while the erasure bookkeeping (pending names, [wipe])
-     * retires names on the stricter [ClearOutcome.completed]. */
-    private data class ClearOutcome(
-        val storageCleared: Boolean,
-        val cacheRequested: Boolean
-    ) {
-        /** Both stages ran: the notion of "the clear completed"
-         * the pending-erasure bookkeeping retires names on. An
-         * absent profile counts as completed — there was nothing
-         * to erase. */
-        val completed: Boolean get() = storageCleared && cacheRequested
+        return SecretProfilePolicy.ErasureOutcome.ofStages(pendingDone, outcome)
     }
 
     /**
      * Erase what can be erased from the profile called [name]
      * while it may still be in use: its cookies and web storage,
-     * via the profile's own managers, and its HTTP cache via
-     * [clearHttpCache]. Service Worker registrations and Cache
-     * Storage are NOT reachable in place and survive until a
-     * delete goes through (device-measured 2026-12-02 on A301SO;
-     * the same measurement confirmed deleteAllData does cover
+     * via the profile's own managers, its HTTP cache via
+     * [clearHttpCache], and its retained geolocation decisions
+     * via the profile's own GeolocationPermissions (v0.54.0).
+     * Service Worker registrations and Cache Storage are NOT
+     * reachable in place and survive until a delete goes
+     * through (device-measured 2026-12-02 on A301SO; the same
+     * measurement confirmed deleteAllData does cover
      * IndexedDB). The owner accepted that narrowed residue for
      * v0.53.0; generation retirement (v0.53.1) removes its
-     * reachability instead of deleting it. Each stage is tried
-     * independently, so one stage's failure never skips the
-     * other. Never throws.
+     * reachability instead of deleting it. The geolocation
+     * stage is defence in depth: the secret flow never retains
+     * a decision (its prompt answers always pass retain=false),
+     * so the store it clears is expected empty — but an erasure
+     * that claims completeness must not leave a permission
+     * record behind on the strength of that expectation. Each
+     * stage is tried independently, so one stage's failure
+     * never skips the others. Never throws.
      */
     private fun clearInPlaceStages(
         context: Context,
         name: String,
         reason: String
-    ): ClearOutcome {
+    ): SecretProfilePolicy.InPlaceClearStages {
         return when (val lookup = lookupProfile(name, reason)) {
-            ProfileLookup.Absent -> ClearOutcome(storageCleared = true, cacheRequested = true)
-            ProfileLookup.Failed -> ClearOutcome(storageCleared = false, cacheRequested = false)
+            ProfileLookup.Absent -> SecretProfilePolicy.InPlaceClearStages.NOTHING_TO_ERASE
+            ProfileLookup.Failed -> SecretProfilePolicy.InPlaceClearStages.UNREADABLE
             is ProfileLookup.Present -> {
                 val started = System.nanoTime()
                 var storageCleared = false
@@ -412,19 +397,33 @@ object SecretProfile {
                     )
                 }
                 val cacheRequested = clearHttpCache(context, name, reason)
+                var permissionsCleared = false
+                try {
+                    lookup.profile.geolocationPermissions.clearAll()
+                    permissionsCleared = true
+                } catch (t: Throwable) {
+                    DebugLog.log(
+                        "tab",
+                        "secret profile permissions clear failed ($reason): " +
+                            t.javaClass.simpleName
+                    )
+                }
                 val ms = (System.nanoTime() - started) / 1_000_000
                 DebugLog.log(
                     "tab",
                     "secret profile in-place clear ($reason): storage=$storageCleared, " +
-                        "cacheRequested=$cacheRequested, ${ms}ms",
+                        "cacheRequested=$cacheRequested, permissions=$permissionsCleared, ${ms}ms",
                 )
-                ClearOutcome(storageCleared, cacheRequested)
+                SecretProfilePolicy.InPlaceClearStages(
+                    storageCleared, cacheRequested, permissionsCleared
+                )
             }
         }
     }
 
-    /** Whether an in-place clear of [name] completed BOTH
-     * stages (storage and cache); see [ClearOutcome.completed]. */
+    /** Whether an in-place clear of [name] completed EVERY
+     * stage (storage, cache and permissions); see
+     * [SecretProfilePolicy.InPlaceClearStages.completed]. */
     private fun clearInPlaceCompleted(context: Context, name: String, reason: String): Boolean =
         clearInPlaceStages(context, name, reason).completed
 
@@ -434,7 +433,7 @@ object SecretProfile {
      * single retired name (the posted pass after the last secret
      * tab closed). Returns true only when the erasure completed:
      * the delete was accepted, or the in-place clear finished
-     * both stages. False leaves the responsibility with the
+     * every stage. False leaves the responsibility with the
      * caller (the pending-erasure set, retried by the erasure
      * entry points). Never throws.
      */
@@ -539,25 +538,27 @@ object SecretProfile {
      * delete is retried by the next cold start's sweep. Only a
      * clear that did not complete retires the name into the pending
      * set, for the next wipe to retry. The outcome's
-     * [EraseOutcome.completed] covers the whole responsibility
+     * [SecretProfilePolicy.ErasureOutcome.completed] covers the whole responsibility
      * of the call: the current generation's erasure AND the
      * pending retries — a retired name whose retry still did
      * not complete makes the outcome incomplete, so a caller
      * reporting success or failure (the clear-data flow) is not
      * told an incomplete erasure succeeded. Never throws.
      */
-    fun wipeOutcome(context: Context, reason: String): EraseOutcome {
-        if (!isSupported()) return EraseOutcome(cacheHandled = true, completed = true)
+    fun wipeOutcome(context: Context, reason: String): SecretProfilePolicy.ErasureOutcome {
+        if (!isSupported()) {
+            return SecretProfilePolicy.ErasureOutcome(cacheHandled = true, completed = true)
+        }
         val processed = erasePendingErasures(context, reason)
         val pendingDone = pendingErasureNames.isEmpty()
         val name = currentGenerationName
         if (name == null) {
             sweepStaleGenerations(reason, processed)
-            return EraseOutcome(cacheHandled = true, completed = pendingDone)
+            return SecretProfilePolicy.ErasureOutcome.ofSweep(pendingDone)
         }
         if (deleteIfPossible(name, reason)) {
             currentGenerationName = null
-            return EraseOutcome(cacheHandled = true, completed = pendingDone)
+            return SecretProfilePolicy.ErasureOutcome.ofSweep(pendingDone)
         }
         val outcome = clearInPlaceStages(context, name, reason)
         if (outcome.completed) {
@@ -565,10 +566,7 @@ object SecretProfile {
         } else {
             retireCurrentGeneration(reason)
         }
-        return EraseOutcome(
-            cacheHandled = outcome.cacheRequested,
-            completed = outcome.completed && pendingDone
-        )
+        return SecretProfilePolicy.ErasureOutcome.ofStages(pendingDone, outcome)
     }
 
     /** [wipeOutcome] for callers that only need the cache

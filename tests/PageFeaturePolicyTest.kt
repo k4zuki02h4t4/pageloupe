@@ -1072,6 +1072,205 @@ fun main() {
         ) == "埋め込みページ（https://bank.example）"
     )
 
+    // ---- Site permission memory (v0.54.0, model B) ----
+
+    // permissionOrigin: the one canonical store key. The two
+    // callbacks spell origins differently (a capture origin
+    // arrives as "https://host:443/", a geolocation origin as
+    // "https://host") and must land on the same key.
+    check(
+        "permissionOrigin: geolocation spelling",
+        PageFeaturePolicy.permissionOrigin("https://example.com") == "https://example.com"
+    )
+    check(
+        "permissionOrigin: capture spelling (default port, slash)",
+        PageFeaturePolicy.permissionOrigin("https://example.com:443/") == "https://example.com"
+    )
+    check(
+        "permissionOrigin: http default port and path dropped",
+        PageFeaturePolicy.permissionOrigin("http://example.com:80/some/page?x=1") ==
+            "http://example.com"
+    )
+    check(
+        "permissionOrigin: non-default port kept",
+        PageFeaturePolicy.permissionOrigin("https://example.com:8443/") ==
+            "https://example.com:8443"
+    )
+    check(
+        "permissionOrigin: scheme and host lowercased",
+        PageFeaturePolicy.permissionOrigin("HTTPS://EXAMPLE.COM/") == "https://example.com"
+    )
+    check(
+        "permissionOrigin: userinfo dropped",
+        PageFeaturePolicy.permissionOrigin("https://user:pass@example.com/") ==
+            "https://example.com"
+    )
+    check(
+        "permissionOrigin: IPv6 literal keeps brackets and port",
+        PageFeaturePolicy.permissionOrigin("http://[::1]:8080/") == "http://[::1]:8080"
+    )
+    check(
+        "permissionOrigin: non-web scheme refused",
+        PageFeaturePolicy.permissionOrigin("file:///etc/passwd") == null
+    )
+    check(
+        "permissionOrigin: blank and null refused",
+        PageFeaturePolicy.permissionOrigin("") == null &&
+            PageFeaturePolicy.permissionOrigin(null) == null &&
+            PageFeaturePolicy.permissionOrigin("https://") == null
+    )
+    check(
+        "permissionOrigin: backslash authority refused",
+        PageFeaturePolicy.permissionOrigin("https://evil.com\\@example.com/") == null
+    )
+    check(
+        "permissionOrigin: non-numeric port refused",
+        PageFeaturePolicy.permissionOrigin("https://example.com:abc/") == null
+    )
+    check(
+        "permissionOrigin: out-of-range ports refused",
+        PageFeaturePolicy.permissionOrigin("https://example.com:99999/") == null &&
+            PageFeaturePolicy.permissionOrigin("https://example.com:-1/") == null
+    )
+    check(
+        "permissionOrigin: trailing-dot host names the same key",
+        PageFeaturePolicy.permissionOrigin("https://example.com./") == "https://example.com" &&
+            PageFeaturePolicy.permissionOrigin("https://example.com.:8443/") ==
+                "https://example.com:8443"
+    )
+    check(
+        "permissionOrigin: space or percent in host refused",
+        PageFeaturePolicy.permissionOrigin("https://exa mple.com/") == null &&
+            PageFeaturePolicy.permissionOrigin("https://ex%61mple.com/") == null
+    )
+
+    // Location OS grant arithmetic: either permission
+    // satisfies a site approval; while neither is held, both
+    // are requested (the OS offers its approximate choice).
+    check(
+        "locationOsGranted: fine held",
+        PageFeaturePolicy.locationOsGranted(
+            setOf(PageFeaturePolicy.PERMISSION_ACCESS_FINE_LOCATION)
+        )
+    )
+    check(
+        "locationOsGranted: coarse held",
+        PageFeaturePolicy.locationOsGranted(
+            setOf(PageFeaturePolicy.PERMISSION_ACCESS_COARSE_LOCATION)
+        )
+    )
+    check(
+        "locationOsGranted: neither held",
+        !PageFeaturePolicy.locationOsGranted(emptySet())
+    )
+    check(
+        "missingLocationPermissions: both asked while neither held",
+        PageFeaturePolicy.missingLocationPermissions(emptySet()) ==
+            PageFeaturePolicy.LOCATION_PERMISSIONS
+    )
+    check(
+        "missingLocationPermissions: nothing asked once either is held",
+        PageFeaturePolicy.missingLocationPermissions(
+            setOf(PageFeaturePolicy.PERMISSION_ACCESS_COARSE_LOCATION)
+        ).isEmpty()
+    )
+
+    // captureDecision: the remembered-answer truth table.
+    val cam = PageFeaturePolicy.RESOURCE_VIDEO_CAPTURE
+    val mic = PageFeaturePolicy.RESOURCE_AUDIO_CAPTURE
+    check(
+        "captureDecision: no record prompts for everything",
+        PageFeaturePolicy.captureDecision(null, listOf(cam, mic)) ==
+            PageFeaturePolicy.CaptureDecision.Prompt(listOf(cam, mic), emptyList())
+    )
+    check(
+        "captureDecision: all remembered granted",
+        PageFeaturePolicy.captureDecision(
+            PageFeaturePolicy.CaptureRecord(granted = setOf(cam, mic)), listOf(cam, mic)
+        ) == PageFeaturePolicy.CaptureDecision.Granted(listOf(cam, mic))
+    )
+    check(
+        "captureDecision: all remembered, one denied",
+        PageFeaturePolicy.captureDecision(
+            PageFeaturePolicy.CaptureRecord(granted = setOf(cam), denied = setOf(mic)),
+            listOf(cam, mic)
+        ) == PageFeaturePolicy.CaptureDecision.Denied
+    )
+    check(
+        "captureDecision: all remembered denied",
+        PageFeaturePolicy.captureDecision(
+            PageFeaturePolicy.CaptureRecord(denied = setOf(cam)), listOf(cam)
+        ) == PageFeaturePolicy.CaptureDecision.Denied
+    )
+    check(
+        "captureDecision: partial record prompts for the unrecorded only",
+        PageFeaturePolicy.captureDecision(
+            PageFeaturePolicy.CaptureRecord(granted = setOf(cam)), listOf(cam, mic)
+        ) == PageFeaturePolicy.CaptureDecision.Prompt(listOf(mic), listOf(cam))
+    )
+    check(
+        "captureDecision: denied plus unrecorded prompts for the unrecorded",
+        PageFeaturePolicy.captureDecision(
+            PageFeaturePolicy.CaptureRecord(denied = setOf(mic)), listOf(cam, mic)
+        ) == PageFeaturePolicy.CaptureDecision.Prompt(listOf(cam), emptyList())
+    )
+    check(
+        "captureDecision: a subset request reads the same record",
+        PageFeaturePolicy.captureDecision(
+            PageFeaturePolicy.CaptureRecord(granted = setOf(cam), denied = setOf(mic)),
+            listOf(cam)
+        ) == PageFeaturePolicy.CaptureDecision.Granted(listOf(cam))
+    )
+    check(
+        "captureDecision: prompt approval grants remembered plus asked, never the denied",
+        PageFeaturePolicy.CaptureDecision.Prompt(
+            toAsk = listOf(cam), alreadyGranted = listOf(mic)
+        ).grantOnApproval == listOf(mic, cam)
+    )
+
+    // The site-prompt side-effect table, shared by both
+    // permission flows: refusals and cancels suppress, only
+    // an explicit refusal is recorded as a refusal.
+    check(
+        "sitePromptSuppresses: approval does not",
+        !PageFeaturePolicy.sitePromptSuppresses(PageFeaturePolicy.SitePromptAnswer.APPROVED)
+    )
+    check(
+        "sitePromptSuppresses: refusal and cancel do",
+        PageFeaturePolicy.sitePromptSuppresses(PageFeaturePolicy.SitePromptAnswer.REFUSED) &&
+            PageFeaturePolicy.sitePromptSuppresses(PageFeaturePolicy.SitePromptAnswer.CANCELLED)
+    )
+    check(
+        "sitePromptRecordsRefusal: only an explicit refusal",
+        PageFeaturePolicy.sitePromptRecordsRefusal(PageFeaturePolicy.SitePromptAnswer.REFUSED) &&
+            !PageFeaturePolicy.sitePromptRecordsRefusal(
+                PageFeaturePolicy.SitePromptAnswer.APPROVED
+            ) &&
+            !PageFeaturePolicy.sitePromptRecordsRefusal(
+                PageFeaturePolicy.SitePromptAnswer.CANCELLED
+            )
+    )
+
+    // Record updates: the latest answer wins, a resource sits
+    // in at most one set.
+    check(
+        "recordApproval: moves to granted, out of denied",
+        PageFeaturePolicy.recordApproval(
+            PageFeaturePolicy.CaptureRecord(denied = setOf(cam)), listOf(cam)
+        ) == PageFeaturePolicy.CaptureRecord(granted = setOf(cam))
+    )
+    check(
+        "recordRefusal: moves to denied, out of granted",
+        PageFeaturePolicy.recordRefusal(
+            PageFeaturePolicy.CaptureRecord(granted = setOf(cam, mic)), listOf(mic)
+        ) == PageFeaturePolicy.CaptureRecord(granted = setOf(cam), denied = setOf(mic))
+    )
+    check(
+        "recordApproval: from no record",
+        PageFeaturePolicy.recordApproval(null, listOf(mic)) ==
+            PageFeaturePolicy.CaptureRecord(granted = setOf(mic))
+    )
+
     println("PageFeaturePolicyTest: $checks checks, $failures failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

@@ -178,6 +178,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private val faviconDir: java.io.File get() = java.io.File(filesDir, FaviconStore.DIR_NAME)
     private lateinit var clearDataPage: FrameLayout
     private lateinit var settingsPage: FrameLayout
+    private lateinit var sitePermissionsPage: FrameLayout
+    private lateinit var sitePermissionsList: LinearLayout
+    private lateinit var sitePermissionsEmptyText: TextView
+    private lateinit var sitePermissionsRevokeAllRow: LinearLayout
+    /** Bumped on every site-permissions refresh: a geolocation
+     * origins callback that lands after a newer refresh (or
+     * after the page closed) must not draw into the list. */
+    private var sitePermissionsRefreshGeneration = 0
     private lateinit var debugLogCheck: android.widget.CheckBox
     private lateinit var debugLogRow: LinearLayout
     private lateinit var exportPage: FrameLayout
@@ -408,6 +416,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         const val REQ_PAGE_PERMISSIONS = 4102
         /** startActivityForResult code for the console-export folder picker. */
         const val REQ_EXPORT_TREE = 4103
+        /** requestPermissions code for page geolocation (v0.54.0). */
+        const val REQ_LOCATION_PERMISSIONS = 4104
 
         // The console-export flow's process-wide state and
         // its serial executor live in ExportController
@@ -901,9 +911,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // DevTools panel and the find bar included), so back
             // dismisses what the user actually sees first. Clear
             // data is checked before history because it can open
-            // on top of it; the settings page never coexists with
-            // another page.
+            // on top of it; the site permissions page opens on
+            // top of the settings page and is checked before it.
             ::clearDataPage.isInitialized && clearDataPage.visibility == View.VISIBLE -> hideClearDataPage()
+            ::sitePermissionsPage.isInitialized && sitePermissionsPage.visibility == View.VISIBLE -> hideSitePermissionsPage()
             ::settingsPage.isInitialized && settingsPage.visibility == View.VISIBLE -> hideSettingsPage()
             ::exportPage.isInitialized && exportPage.visibility == View.VISIBLE -> hideExportPage()
             ::bookmarksPage.isInitialized && bookmarksPage.visibility == View.VISIBLE -> backInBookmarksPage()
@@ -1207,6 +1218,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         buildClearDataPage()
         buildSettingsPage()
         buildExportPage()
+        buildSitePermissionsPage()
         buildBookmarksPage()
         // Last child of the root, so the lock cover sits
         // above every page and the switcher (v0.53.0).
@@ -2807,6 +2819,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         t.downloadPromptSuppressed = old.downloadPromptSuppressed
         t.permissionPromptSuppressed = old.permissionPromptSuppressed
         t.permissionWebViewCancels = old.permissionWebViewCancels
+        t.geolocationWebViewCancels = old.geolocationWebViewCancels
         // The JS-dialog flood policy travels for the same
         // reason (SEC-1 of v0.44.3): its records are the
         // user's own suppression choices, releasable only
@@ -6378,6 +6391,41 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         lockNote.setPadding(Ui.dp(this, 16), Ui.dp(this, 2), Ui.dp(this, 16), Ui.dp(this, 12))
         column.addView(lockNote)
 
+        // The site permissions section (v0.54.0, model B):
+        // site answers to permission prompts are remembered
+        // per origin, and this row is where they are undone —
+        // a remembered answer with no revocation path would
+        // leave the user only the clear-data flow's nuclear
+        // option. The row opens the site permissions page.
+        val permSection = Ui.textRow(this, "権限", 13f, Colors.ON_SURFACE_VARIANT)
+        permSection.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 4))
+        column.addView(permSection)
+        val permRow = LinearLayout(this)
+        permRow.orientation = LinearLayout.HORIZONTAL
+        permRow.gravity = Gravity.CENTER_VERTICAL
+        permRow.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12))
+        val permIcon = ImageView(this)
+        permIcon.setImageResource(R.drawable.ic_shield)
+        permIcon.setColorFilter(Colors.ON_SURFACE_VARIANT)
+        permIcon.layoutParams = LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24))
+        permRow.addView(permIcon)
+        val permTexts = LinearLayout(this)
+        permTexts.orientation = LinearLayout.VERTICAL
+        permTexts.setPadding(Ui.dp(this, 14), 0, 0, 0)
+        permTexts.layoutParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        permTexts.addView(Ui.textRow(this, "サイトの権限", 15f))
+        permTexts.addView(
+            Ui.textRow(
+                this, "サイトごとに覚えた許可・拒否を確認して取り消せます",
+                13f, Colors.ON_SURFACE_VARIANT,
+            )
+        )
+        permRow.addView(permTexts)
+        permRow.setOnClickListener { showSitePermissionsPage() }
+        column.addView(permRow)
+
         // The ad-block section (spec section 5.1) is taller
         // than the screen once the list states and exceptions
         // are in, so it lives in its own scroll area under the
@@ -6940,7 +6988,359 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     private fun hideSettingsPage() {
+        // The site permissions page opens over this one; it
+        // never outlives it.
+        if (::sitePermissionsPage.isInitialized) hideSitePermissionsPage()
         settingsPage.visibility = View.GONE
+    }
+
+    /**
+     * The retained geolocation decisions the normal tabs'
+     * answers live in, or null when no store can be named.
+     * With multi-profile support that is the default
+     * profile's store — the normal tabs' profile, and the
+     * only one whose remembered answers the settings page
+     * and the clear-data flow manage (a secret generation's
+     * records are its own erasure flow's business:
+     * SecretProfile clears them in place and by generation
+     * rotation). Without multi-profile support there is
+     * exactly one geolocation store, the legacy global one —
+     * the same store the WebView retains answers into — so
+     * it is the handle to list and revoke through (v0.54.0
+     * review SEC-2). When the support probe itself failed
+     * (UNKNOWN), guess neither way: callers treat null as
+     * "cannot manage" — the settings page skips the section
+     * and a data clear reports failure, not success.
+     */
+    private fun defaultGeolocationPermissions(): android.webkit.GeolocationPermissions? =
+        when (ProfileSupport.supportState()) {
+            ProfileSupport.SupportState.SUPPORTED -> runCatching {
+                androidx.webkit.ProfileStore.getInstance()
+                    .getProfile(androidx.webkit.Profile.DEFAULT_PROFILE_NAME)
+                    ?.geolocationPermissions
+            }.getOrNull()
+            ProfileSupport.SupportState.UNSUPPORTED ->
+                runCatching { android.webkit.GeolocationPermissions.getInstance() }.getOrNull()
+            ProfileSupport.SupportState.UNKNOWN -> null
+        }
+
+    /** Builds the site permissions page (v0.54.0, model B):
+     * every origin with a remembered permission answer —
+     * geolocation answers retained by the WebView in the
+     * default profile, capture answers in SitePermissionStore
+     * — each with its own revocation, plus a revoke-all. It
+     * opens over the settings page and closes back onto it. */
+    private fun buildSitePermissionsPage() {
+        val pageRoot = FrameLayout(this)
+        pageRoot.setBackgroundColor(Colors.SURFACE)
+        pageRoot.visibility = View.GONE
+        sitePermissionsPage = pageRoot
+        // Consume touches so they cannot fall through to the
+        // settings page underneath (the pages' rule).
+        pageRoot.isClickable = true
+
+        val column = LinearLayout(this)
+        column.orientation = LinearLayout.VERTICAL
+        pageRoot.addView(
+            column,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        // Header: close button on the left, then the title —
+        // the settings page's header shape.
+        val header = LinearLayout(this)
+        header.orientation = LinearLayout.HORIZONTAL
+        header.gravity = Gravity.CENTER_VERTICAL
+        header.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 16), Ui.dp(this, 6))
+        val closeBtn = Ui.iconButton(this, R.drawable.ic_close, "サイトの権限を閉じる")
+        closeBtn.setOnClickListener { hideSitePermissionsPage() }
+        header.addView(closeBtn)
+        val title = Ui.textRow(this, "サイトの権限", 18f)
+        title.setTypeface(null, Typeface.BOLD)
+        header.addView(title)
+        column.addView(header)
+
+        // The revoke-all row: shown only while the list is
+        // non-empty (refreshSitePermissionsPage keeps its
+        // visibility in step with the rows).
+        val revokeAll = LinearLayout(this)
+        revokeAll.orientation = LinearLayout.HORIZONTAL
+        revokeAll.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        revokeAll.setPadding(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), Ui.dp(this, 4))
+        val revokeAllText = Ui.textRow(this, "すべて取り消す", 14f, Colors.PRIMARY)
+        revokeAllText.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8))
+        revokeAll.addView(revokeAllText)
+        revokeAll.setOnClickListener { revokeAllSitePermissions() }
+        sitePermissionsRevokeAllRow = revokeAll
+        column.addView(revokeAll)
+
+        val empty = Ui.textRow(
+            this, "許可または拒否を覚えたサイトはありません",
+            14f, Colors.ON_SURFACE_VARIANT,
+        )
+        empty.setPadding(Ui.dp(this, 16), Ui.dp(this, 24), Ui.dp(this, 16), 0)
+        sitePermissionsEmptyText = empty
+        column.addView(empty)
+
+        val scroll = android.widget.ScrollView(this)
+        scroll.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        )
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        sitePermissionsList = list
+        scroll.addView(list)
+        column.addView(scroll)
+
+        root.addView(
+            sitePermissionsPage,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+    }
+
+    private fun showSitePermissionsPage() {
+        // Same focus evacuation as the settings page: nothing
+        // behind this page may keep the keyboard.
+        if (currentFocus != null) moveFocusToSink()
+        hideKeyboard()
+        refreshSitePermissionsPage()
+        sitePermissionsPage.visibility = View.VISIBLE
+    }
+
+    private fun hideSitePermissionsPage() {
+        // Invalidate any in-flight origins callback: it must
+        // not draw into a list the user has left.
+        sitePermissionsRefreshGeneration++
+        // Drop the drawn rows with the page: the list is
+        // rebuilt on every show, and closed pages elsewhere
+        // do not keep their content either (v0.54.0 review
+        // PER-7).
+        sitePermissionsList.removeAllViews()
+        sitePermissionsPage.visibility = View.GONE
+    }
+
+    /** Rebuilds the list from the two stores. The capture
+     * records read synchronously; the retained geolocation
+     * origins arrive by callback, and their per-origin answers
+     * by a second round — the whole continuation runs on the
+     * main thread and re-checks the refresh generation, so a
+     * page closed or refreshed in between is never drawn
+     * into. */
+    private fun refreshSitePermissionsPage() {
+        val generation = ++sitePermissionsRefreshGeneration
+        val capture = SitePermissionStore.captureOrigins(this)
+            .associateWith { SitePermissionStore.captureRecord(this, it) }
+        val geo = defaultGeolocationPermissions()
+        if (geo == null) {
+            drawSitePermissionRows(capture, emptyMap())
+            return
+        }
+        // Draw the capture rows at once and merge the
+        // geolocation rows in when their callbacks land: the
+        // page is never hostage to the slowest WebView
+        // callback, and if one is ever lost the capture half
+        // still shows (v0.54.0 review PER-2 / SEN-6).
+        drawSitePermissionRows(capture, emptyMap(), geoPending = true)
+        geo.getOrigins { origins ->
+            mainHandler.post {
+                if (generation != sitePermissionsRefreshGeneration) return@post
+                val raw = origins?.filterNotNull().orEmpty()
+                if (raw.isEmpty()) {
+                    drawSitePermissionRows(capture, emptyMap())
+                    return@post
+                }
+                val byKey = mutableMapOf<String, MutableList<Pair<String, Boolean>>>()
+                var remaining = raw.size
+                for (origin in raw) {
+                    geo.getAllowed(origin) { allowed ->
+                        mainHandler.post {
+                            if (generation != sitePermissionsRefreshGeneration) return@post
+                            // A null answer means "no record
+                            // (any more)" — a revoke raced this
+                            // read, most likely — and is NOT a
+                            // remembered refusal: the origin
+                            // simply does not appear (SEN-R3-3).
+                            if (allowed != null) {
+                                val key = PageFeaturePolicy.permissionOrigin(origin) ?: origin
+                                byKey.getOrPut(key) { mutableListOf() }
+                                    .add(origin to allowed)
+                            }
+                            // Merge incrementally (v0.54.0
+                            // review PER-9): every arrival
+                            // redraws, so one lost callback
+                            // costs that one origin, not the
+                            // whole section.
+                            remaining--
+                            drawSitePermissionRows(
+                                capture, byKey, geoPending = remaining > 0
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun drawSitePermissionRows(
+        capture: Map<String, PageFeaturePolicy.CaptureRecord?>,
+        geoByKey: Map<String, List<Pair<String, Boolean>>>,
+        geoPending: Boolean = false,
+    ) {
+        val list = sitePermissionsList
+        list.removeAllViews()
+        val keys = (capture.keys + geoByKey.keys).sorted()
+        // While the geolocation half is still loading, an
+        // empty list says "loading", not "nothing remembered"
+        // (SEN-6).
+        sitePermissionsEmptyText.text =
+            if (keys.isEmpty() && geoPending) {
+                "読み込み中…"
+            } else {
+                "許可または拒否を覚えたサイトはありません"
+            }
+        sitePermissionsEmptyText.visibility =
+            if (keys.isEmpty()) View.VISIBLE else View.GONE
+        sitePermissionsRevokeAllRow.visibility =
+            if (keys.isEmpty()) View.GONE else View.VISIBLE
+        for (key in keys) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12))
+            val texts = LinearLayout(this)
+            texts.orientation = LinearLayout.VERTICAL
+            texts.layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+            texts.addView(Ui.textRow(this, key, 15f))
+            val parts = ArrayList<String>()
+            geoByKey[key]?.let { entries ->
+                // One retained answer per origin in practice;
+                // if several raw forms ever map to one key,
+                // the summary says 許可 when any of them allows.
+                parts.add("位置情報: " + if (entries.any { it.second }) "許可" else "拒否")
+            }
+            capture[key]?.let { record ->
+                if (PageFeaturePolicy.RESOURCE_VIDEO_CAPTURE in record.granted) {
+                    parts.add("カメラ: 許可")
+                }
+                if (PageFeaturePolicy.RESOURCE_VIDEO_CAPTURE in record.denied) {
+                    parts.add("カメラ: 拒否")
+                }
+                if (PageFeaturePolicy.RESOURCE_AUDIO_CAPTURE in record.granted) {
+                    parts.add("マイク: 許可")
+                }
+                if (PageFeaturePolicy.RESOURCE_AUDIO_CAPTURE in record.denied) {
+                    parts.add("マイク: 拒否")
+                }
+            }
+            texts.addView(
+                Ui.textRow(this, parts.joinToString(" / "), 13f, Colors.ON_SURFACE_VARIANT)
+            )
+            row.addView(texts)
+            val revoke = Ui.textRow(this, "取り消し", 14f, Colors.PRIMARY)
+            revoke.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8))
+            // A 48dp target, and a description that names the
+            // origin: every row's button reads the same word,
+            // so TalkBack needs the target spelled out
+            // (v0.54.0 review SEN-6).
+            revoke.minimumHeight = Ui.dp(this, 48)
+            revoke.gravity = Gravity.CENTER
+            revoke.contentDescription = "「$key」の権限の記録を取り消す"
+            revoke.setOnClickListener {
+                // Forget this origin's answers in both stores.
+                // The capture half revokes FIRST, synchronously:
+                // it must not wait on a WebView callback that
+                // may never arrive (v0.54.0 review SEN-R3-1).
+                // The success line prints only when the write
+                // did not fail, so the log never claims both
+                // (SEN-R4-2).
+                var captureWriteFailed = false
+                if (capture.containsKey(key) &&
+                    !SitePermissionStore.revokeCapture(this, key)
+                ) {
+                    captureWriteFailed = true
+                    DebugLog.log(
+                        "perm",
+                        "site permission revoke: store write failed for origin=$key"
+                    )
+                }
+                if (!captureWriteFailed) {
+                    DebugLog.log("perm", "site permission revoked for origin=$key")
+                }
+                refreshSitePermissionsPage()
+                // The geolocation half resolves its raw origins
+                // at CLICK time, not from the drawn rows: a row
+                // drawn while the geolocation half was still
+                // loading carries no raw origins yet, and
+                // revoking from it would silently leave the
+                // retained answer behind (SEN-R2-3).
+                val clickGeneration = sitePermissionsRefreshGeneration
+                val geo = defaultGeolocationPermissions()
+                    ?: return@setOnClickListener
+                geo.getOrigins { origins ->
+                    mainHandler.post {
+                        var cleared = false
+                        origins?.filterNotNull()?.forEach { rawOrigin ->
+                            if (PageFeaturePolicy.permissionOrigin(rawOrigin) == key) {
+                                runCatching { geo.clear(rawOrigin) }
+                                    .onFailure {
+                                        DebugLog.log(
+                                            "perm",
+                                            "site permission revoke: geolocation" +
+                                                " clear failed: ${it.javaClass.simpleName}"
+                                        )
+                                    }
+                                cleared = true
+                            }
+                        }
+                        // Redraw only while this click's list
+                        // is still the one on screen: the page
+                        // may have been closed (its rows are
+                        // dropped on hide) or refreshed while
+                        // the origins were in flight (SEN-R3-2).
+                        if (cleared &&
+                            clickGeneration == sitePermissionsRefreshGeneration &&
+                            sitePermissionsPage.visibility == View.VISIBLE
+                        ) {
+                            refreshSitePermissionsPage()
+                        }
+                    }
+                }
+            }
+            row.addView(revoke)
+            list.addView(row)
+        }
+    }
+
+    /** Forget every remembered site answer in both stores
+     * (the site permissions page's revoke-all). Each store's
+     * failure is logged on its own: one failing must not
+     * hide the other (v0.54.0 review SEN-5). */
+    private fun revokeAllSitePermissions() {
+        val geo = defaultGeolocationPermissions()
+        if (geo == null) {
+            DebugLog.log("perm", "revoke all: geolocation store unavailable")
+        } else {
+            runCatching { geo.clearAll() }
+                .onFailure {
+                    DebugLog.log(
+                        "perm",
+                        "revoke all: geolocation clear failed: ${it.javaClass.simpleName}",
+                    )
+                }
+        }
+        if (!SitePermissionStore.clearAll(this)) {
+            DebugLog.log("perm", "revoke all: permission records clear failed")
+        }
+        DebugLog.log("perm", "all site permissions revoked")
+        refreshSitePermissionsPage()
     }
 
     /** Reflect the saved debug-log state in the settings page's
@@ -8109,6 +8509,32 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             ok = false
             DebugLog.log("clear", "ad-block exceptions clear failed: $it")
         }
+        // The remembered site permission answers are site
+        // settings too (v0.54.0, model B): the retained
+        // geolocation decisions in the default profile and
+        // the capture records. A clear that left them behind
+        // would keep sites the user believes forgotten
+        // silently granted (or refused). Each store clears
+        // in its OWN guard and contributes its own failure:
+        // one throwing must neither skip the other nor let
+        // the clear claim a success it did not earn — and
+        // "no store to manage" (defaultGeolocationPermissions
+        // null) is a failure to report, not a silent pass
+        // (v0.54.0 review SEN-5 / SEC-2).
+        val geoPerms = defaultGeolocationPermissions()
+        if (geoPerms == null) {
+            ok = false
+            DebugLog.log("clear", "site permissions: geolocation store unavailable")
+        } else {
+            runCatching { geoPerms.clearAll() }.onFailure {
+                ok = false
+                DebugLog.log("clear", "site permissions geolocation clear failed: $it")
+            }
+        }
+        if (!SitePermissionStore.clearAll(this)) {
+            ok = false
+            DebugLog.log("clear", "site permissions records clear failed")
+        }
         return ok
     }
 
@@ -8252,6 +8678,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             }
             pendingPermission.takeIf { it.tab === prev }
                 ?.let { denyPermission(it, "tab switched away") }
+            pendingGeolocation.takeIf { it.tab === prev }
+                ?.let { answerGeolocation(it, allow = false, retain = false) }
             // And a granted camera/microphone capture ends
             // (SEN-382): it must not keep running in the tab
             // the user just left.
@@ -9530,6 +9958,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (::historyPage.isInitialized && historyPage.visibility == View.VISIBLE) return true
         if (::clearDataPage.isInitialized && clearDataPage.visibility == View.VISIBLE) return true
         if (::settingsPage.isInitialized && settingsPage.visibility == View.VISIBLE) return true
+        if (::sitePermissionsPage.isInitialized && sitePermissionsPage.visibility == View.VISIBLE) return true
         if (::exportPage.isInitialized && exportPage.visibility == View.VISIBLE) return true
         if (::bookmarksPage.isInitialized && bookmarksPage.visibility == View.VISIBLE) return true
         if (isFullscreenShowing()) return true
@@ -9568,6 +9997,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      */
     private fun otherModalPending(): Boolean =
         pendingDownload.isPending() || pendingPermission.isPending() ||
+            pendingGeolocation.isPending() ||
             pendingJsDialog.isPending()
 
     /**
@@ -9582,6 +10012,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         val kinds = ArrayList<String>(4)
         if (pendingDownload.isPending()) kinds.add("download")
         if (pendingPermission.isPending()) kinds.add("permission")
+        if (pendingGeolocation.isPending()) kinds.add("geolocation")
         if (pendingJsDialog.isPending()) kinds.add("jsdialog")
         if (translateConsentDialog != null || translateProgressDialog != null) kinds.add("translate")
         if (adBlockInitDialog != null) kinds.add("adblock")
@@ -10534,8 +10965,29 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         var dialog: android.app.AlertDialog? = null,
         var siteApproved: Boolean = false,
         /** When the prompt appeared (SEN-305's arm delay). */
-        var shownAtMs: Long = 0
-    )
+        var shownAtMs: Long = 0,
+        /** The canonical origin key the remembered-answer
+         * store is indexed by (PageFeaturePolicy.permissionOrigin),
+         * or null when this request carries no recordable
+         * origin — a secret tab always passes null: its
+         * answers are never read from or written to the store
+         * (v0.54.0, model B). */
+        val originKey: String? = null,
+        /** The resources the site prompt actually asks about:
+         * the ones with no remembered answer. Empty when a
+         * remembered grant answered for the whole request and
+         * no prompt was shown. */
+        val promptResources: List<String> = emptyList(),
+        /** Resources a remembered grant already covers; they
+         * ride along on approval so the grant answers the
+         * whole request. */
+        val preGranted: List<String> = emptyList(),
+    ) {
+        /** Everything an approval grants: the remembered part
+         * plus the prompted part. A remembered-denied resource
+         * is in neither and stays ungranted. */
+        val grantResources: List<String> get() = preGranted + promptResources
+    }
 
     private val pendingPermission = PendingSlot<PendingPermission>()
 
@@ -10582,6 +11034,43 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             DebugLog.log("perm", "denied (suppressed after refusal) origin=${permissionOriginForLog(tab, request)}")
             return
         }
+        // The remembered-answer store (v0.54.0, model B):
+        // normal tabs only, and only for the tab's OWN top
+        // document. Records key on the requesting frame's
+        // origin — but a frame embedded from another site is
+        // a context the user never saw when they answered
+        // (v0.54.0 review SEC-4): an answer given for a widget
+        // on one site must not silently hold on every other
+        // site embedding it. A cross-origin frame's key is
+        // therefore null, exactly like a secret tab's: it is
+        // asked fresh each time and its answer is not
+        // recorded.
+        val originKey = if (tab.secret) {
+            null
+        } else {
+            PageFeaturePolicy.permissionOrigin(request.origin?.toString())
+                ?.takeIf {
+                    it == PageFeaturePolicy.permissionOrigin(tab.lastCommittedUrl)
+                }
+        }
+        // A null record decides as a full prompt — the
+        // policy's own unrecorded case — so the secret and
+        // cross-origin paths run the same exhaustive decision
+        // as the recorded one instead of a side branch
+        // (v0.54.0 review SEN-4).
+        val decision = PageFeaturePolicy.captureDecision(
+            originKey?.let { SitePermissionStore.captureRecord(this, it) },
+            grantable,
+        )
+        if (decision is PageFeaturePolicy.CaptureDecision.Denied) {
+            // A remembered refusal answers for the user: deny
+            // without a prompt, exactly as a fresh refusal
+            // would tell the page. The settings page's site
+            // permissions list is where it is undone.
+            denyQuietly(request)
+            DebugLog.log("perm", "denied (remembered refusal) origin=${permissionOriginForLog(tab, request)}")
+            return
+        }
         if (isUserModalPending()) {
             // Never stack over another modal (SEN-356): a
             // download confirmation or a JS dialog is already
@@ -10592,7 +11081,42 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             DebugLog.log("perm", "denied (another modal is pending: ${pendingModalKinds()}) origin=${permissionOriginForLog(tab, request)}")
             return
         }
-        if (!pendingPermission.offer(PendingPermission(tab, request))) {
+        if (decision is PageFeaturePolicy.CaptureDecision.Granted) {
+            // A remembered grant answers the site question:
+            // no prompt. The entry is born site-approved, and
+            // only the OS grant state can still refuse — via
+            // the same result handler a fresh approval uses.
+            // The resources granted are the decision's own
+            // composition, never re-derived here (SEN-4).
+            val entry = PendingPermission(
+                tab, request, siteApproved = true,
+                originKey = originKey, preGranted = decision.resources,
+            )
+            if (!pendingPermission.offer(entry)) {
+                denyQuietly(request)
+                DebugLog.log("perm", "denied (another request pending) origin=${permissionOriginForLog(tab, request)}")
+                return
+            }
+            tab.expirePopupProbes()
+            val missing = missingPagePermissions(decision.resources)
+            if (missing.isEmpty()) {
+                pendingPermission.takeIf { it === entry }
+                    ?.let { grantPermission(it, decision.resources) }
+            } else {
+                requestPermissions(missing.toTypedArray(), REQ_PAGE_PERMISSIONS)
+            }
+            return
+        }
+        val prompt = decision as PageFeaturePolicy.CaptureDecision.Prompt
+        if (!pendingPermission.offer(
+                PendingPermission(
+                    tab, request,
+                    originKey = originKey,
+                    promptResources = prompt.toAsk,
+                    preGranted = prompt.alreadyGranted,
+                )
+            )
+        ) {
             // One prompt at a time; a second page's request is
             // denied rather than queued invisibly. (Backstop:
             // the modal predicate above refuses first, so this
@@ -10610,7 +11134,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // The per-site prompt comes FIRST: the OS permission
         // dialog is only worth raising for a site the user has
         // actually approved.
-        showPermissionPrompt(grantable)
+        showPermissionPrompt()
     }
 
     override fun onRequestPermissionsResult(
@@ -10619,10 +11143,35 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_LOCATION_PERMISSIONS) {
+            val entry = pendingGeolocation.peek() ?: return
+            if (!entry.siteApproved) return
+            val grantedNow = PageFeaturePolicy.locationOsGranted(osGrantedPermissions())
+            pendingGeolocation.takeIf { it === entry }?.let {
+                if (grantedNow) {
+                    answerGeolocation(it, allow = true, retain = it.retainAnswers)
+                } else {
+                    // The OS refused (or offered neither): the
+                    // site approval is NOT remembered as a
+                    // refusal — only this answer is no, and the
+                    // tab is suppressed like a capture OS
+                    // refusal, so the page cannot loop prompts
+                    // against an OS setting the user controls.
+                    it.tab.permissionPromptSuppressed = true
+                    answerGeolocation(it, allow = false, retain = false)
+                }
+            }
+            return
+        }
         if (requestCode != REQ_PAGE_PERMISSIONS) return
         val entry = pendingPermission.peek() ?: return
         if (!entry.siteApproved) return
-        val grantable = PageFeaturePolicy.grantableResources(entry.request.resources)
+        // The grant answers the entry's composed list — NOT
+        // the raw request resources: a remembered-denied
+        // resource the page asked for again is in neither the
+        // prompted nor the remembered-granted part and must
+        // stay ungranted (v0.54.0, model B).
+        val grantable = entry.grantResources
         if (missingPagePermissions(grantable).isEmpty()) {
             pendingPermission.takeIf { it === entry }?.let { grantPermission(it, grantable) }
         } else {
@@ -10630,6 +11179,19 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 ?.let { denyPermission(it, "system permission refused", suppress = true) }
         }
     }
+
+    /** The OS permissions the app currently holds, as a set —
+     * the input PageFeaturePolicy's grant arithmetic reads. */
+    private fun osGrantedPermissions(): Set<String> =
+        listOf(
+            PageFeaturePolicy.PERMISSION_CAMERA,
+            PageFeaturePolicy.PERMISSION_RECORD_AUDIO,
+            PageFeaturePolicy.PERMISSION_ACCESS_FINE_LOCATION,
+            PageFeaturePolicy.PERMISSION_ACCESS_COARSE_LOCATION,
+        ).filter {
+            checkSelfPermission(it) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.toSet()
 
     /**
      * The runtime permissions a grant of [grantable] still needs,
@@ -10647,9 +11209,13 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         return PageFeaturePolicy.missingPermissions(grantable, granted)
     }
 
-    private fun showPermissionPrompt(grantable: List<String>) {
+    private fun showPermissionPrompt() {
         val entry = pendingPermission.peek() ?: return
-        val names = grantable.joinToString(" と ") {
+        // The prompt names only what it asks about: resources
+        // a remembered grant already covers are not re-asked
+        // (v0.54.0, model B) — they ride along via the entry's
+        // grantResources when this prompt approves.
+        val names = entry.promptResources.joinToString(" と ") {
             if (it == PageFeaturePolicy.RESOURCE_VIDEO_CAPTURE) "カメラ" else "マイク"
         }
         val origin = PageFeaturePolicy.displayText(entry.request.origin?.toString())
@@ -10680,10 +11246,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             if (current === entry && !current.siteApproved) {
                 current.siteApproved = true
                 current.dialog = null
-                val missing = missingPagePermissions(grantable)
+                val missing = missingPagePermissions(entry.grantResources)
                 if (missing.isEmpty()) {
                     pendingPermission.takeIf { it === entry }
-                        ?.let { grantPermission(it, grantable) }
+                        ?.let { grantPermission(it, entry.grantResources) }
                 } else {
                     requestPermissions(missing.toTypedArray(), REQ_PAGE_PERMISSIONS)
                 }
@@ -10696,13 +11262,40 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // is installed on the button after show(), where
             // dismissal is explicit.
             .setPositiveButton("許可", null)
+            // The side effects of each answer come from the
+            // policy's one table (SitePromptAnswer), shared
+            // with the geolocation prompt: a refusal
+            // suppresses and is recorded; a cancel (Back, an
+            // outside tap) suppresses but is NOT recorded —
+            // it is not an expressed refusal (v0.54.0 review
+            // SEN-3, SEN-R2-2).
             .setNegativeButton("拒否") { _, _ ->
                 pendingPermission.takeIf { it === entry }
-                    ?.let { denyPermission(it, "user refused", suppress = true) }
+                    ?.let {
+                        denyPermission(
+                            it, "user refused",
+                            suppress = PageFeaturePolicy.sitePromptSuppresses(
+                                PageFeaturePolicy.SitePromptAnswer.REFUSED
+                            ),
+                            rememberRefusal = PageFeaturePolicy.sitePromptRecordsRefusal(
+                                PageFeaturePolicy.SitePromptAnswer.REFUSED
+                            ),
+                        )
+                    }
             }
             .setOnCancelListener {
                 pendingPermission.takeIf { it === entry }
-                    ?.let { denyPermission(it, "prompt cancelled", suppress = true) }
+                    ?.let {
+                        denyPermission(
+                            it, "prompt cancelled",
+                            suppress = PageFeaturePolicy.sitePromptSuppresses(
+                                PageFeaturePolicy.SitePromptAnswer.CANCELLED
+                            ),
+                            rememberRefusal = PageFeaturePolicy.sitePromptRecordsRefusal(
+                                PageFeaturePolicy.SitePromptAnswer.CANCELLED
+                            ),
+                        )
+                    }
             }
             .create()
         entry.dialog = dialog
@@ -10772,6 +11365,27 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // that follows, and losing the foreground ends it
             // (stopMediaCapture).
             entry.tab.mediaCaptureGranted = true
+            // And in the remembered-answer store (v0.54.0,
+            // model B): the granted resources are the origin's
+            // remembered approval, so the site is not prompted
+            // again. Idempotent on the remembered-grant path
+            // (the record already says this). Secret tabs
+            // never record (their entries carry no originKey).
+            val key = entry.originKey
+            if (key != null) {
+                // Write only on a real change: the
+                // remembered-grant path lands here on every
+                // request, and re-committing an identical
+                // record each time is pure churn (v0.54.0
+                // review PER-10).
+                val current = SitePermissionStore.captureRecord(this, key)
+                val updated = PageFeaturePolicy.recordApproval(current, grantable)
+                if (updated != current &&
+                    !SitePermissionStore.putCaptureRecord(this, key, updated)
+                ) {
+                    DebugLog.log("perm", "remember approval: store write failed")
+                }
+            }
             DebugLog.log("perm", "granted by user")
             if (activityStopped || entry.tab !== activeTab) {
                 // The grant landed while the tab was not on
@@ -10883,13 +11497,44 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         tab.webView.loadUrl("about:blank")
     }
 
-    private fun denyPermission(entry: PendingPermission, reason: String, suppress: Boolean = false) {
+    private fun denyPermission(
+        entry: PendingPermission,
+        reason: String,
+        suppress: Boolean = false,
+        rememberRefusal: Boolean = false,
+    ) {
         entry.dialog?.let { if (it.isShowing) it.dismiss() }
         if (suppress) {
             // A refusal the USER expressed (the site prompt or
             // the OS dialog): this tab's pages do not get to ask
             // again until the user navigates explicitly.
             entry.tab.permissionPromptSuppressed = true
+        }
+        if (rememberRefusal) {
+            // A refusal at the SITE prompt is a remembered
+            // answer (v0.54.0, model B): the prompted resources
+            // are recorded denied for the origin, so the site
+            // is not asked again until the user revokes it in
+            // the settings page. Only the site prompt passes
+            // this flag — an OS-dialog refusal must NOT record:
+            // the site was approved, only the OS said no, and
+            // the remembered site answer survives it. Secret
+            // tabs never record (their entries carry no
+            // originKey).
+            val key = entry.originKey
+            if (key != null && entry.promptResources.isNotEmpty()) {
+                val current = SitePermissionStore.captureRecord(this, key)
+                val updated = PageFeaturePolicy.recordRefusal(
+                    current, entry.promptResources
+                )
+                if (updated == current) {
+                    DebugLog.log("perm", "refusal already remembered for origin=$key")
+                } else if (SitePermissionStore.putCaptureRecord(this, key, updated)) {
+                    DebugLog.log("perm", "refusal remembered for origin=$key")
+                } else {
+                    DebugLog.log("perm", "remember refusal: store write failed for origin=$key")
+                }
+            }
         }
         denyQuietly(entry.request)
         DebugLog.log("perm", "denied ($reason)")
@@ -10923,8 +11568,279 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         }
     }
 
+    override fun onGeolocationPermissionsHidePrompt(tab: BrowserTab) {
+        // Hidden by the WebView itself (the requesting frame
+        // navigated or went away): drop the pending entry
+        // WITHOUT answering its callback — the geolocation
+        // twin of onPermissionRequestCanceled (v0.54.0 review
+        // SEN-1 / SEC-3). The request no longer exists, and
+        // an answer — above all a retained one — would land
+        // in a context the user is no longer looking at: the
+        // page under the dialog may already be another site.
+        // The cancel is counted like the capture twin's: a
+        // page that asks and instantly cancels in a loop
+        // never gives the user a refusal to press, so past a
+        // few repetitions the count starts the same
+        // suppression a refusal would.
+        val entry = pendingGeolocation.takeIf { it.tab === tab } ?: return
+        entry.dialog?.let { if (it.isShowing) it.dismiss() }
+        entry.tab.geolocationWebViewCancels++
+        if (entry.tab.geolocationWebViewCancels >= MAX_PERMISSION_WEBVIEW_CANCELS) {
+            entry.tab.permissionPromptSuppressed = true
+            DebugLog.log("geo", "suppressed after repeated WebView cancels")
+        } else {
+            DebugLog.log(
+                "geo",
+                "prompt hidden by WebView; entry dropped" +
+                    " origin=${geolocationOriginForLog(entry.tab, entry.origin)}"
+            )
+        }
+    }
+
     private fun permissionOriginForLog(tab: BrowserTab, request: android.webkit.PermissionRequest): String =
         if (tab.secret) "<redacted>" else request.origin?.toString() ?: ""
+
+    // ---------- Geolocation (v0.54.0) ----------
+    //
+    // The geolocation counterpart of the capture flow above:
+    // the same guards, the same prompt-then-OS order, the same
+    // remembered-answer model (B) — with the WebView itself as
+    // the store. Answering the callback with retain = true
+    // records the answer for the origin in the tab's profile,
+    // and a retained answer means this callback is never
+    // invoked for that origin again (the WebView applies the
+    // record itself), which is why the flow below only ever
+    // runs for origins with no record yet. Retain is a normal
+    // tab's privilege, for its OWN top document: a secret
+    // tab's answers and a cross-origin frame's answers always
+    // pass retain = false (the entry's retainAnswers), and
+    // administrative answers (a guard refusal, a retirement)
+    // always pass retain = false too — a site must never
+    // gain a remembered refusal the user did not actually
+    // give.
+
+    private data class PendingGeolocation(
+        val tab: BrowserTab,
+        /** The origin exactly as the WebView delivered it:
+         * the callback is answered with THIS string. */
+        val origin: String,
+        val callback: android.webkit.GeolocationPermissions.Callback,
+        /** Whether this entry's own answers may be retained:
+         * a normal tab, for its OWN top document. A secret
+         * tab's answers never retain, and neither do a
+         * cross-origin frame's (v0.54.0 review SEC-4 — the
+         * WebView would record them for the embedded origin,
+         * valid on every site that embeds it). */
+        val retainAnswers: Boolean,
+        var dialog: android.app.AlertDialog? = null,
+        var siteApproved: Boolean = false,
+        /** When the prompt appeared (SEN-305's arm delay). */
+        var shownAtMs: Long = 0
+    )
+
+    private val pendingGeolocation = PendingSlot<PendingGeolocation>()
+
+    override fun onGeolocationPermissionsShowPrompt(
+        tab: BrowserTab,
+        origin: String,
+        callback: android.webkit.GeolocationPermissions.Callback
+    ) {
+        if (tab !== activeTab) {
+            // Only the tab on screen may ask (the capture
+            // rule): a background page must not raise a prompt
+            // the user would mistake for the visible page's.
+            answerGeolocationCallback(origin, callback, allow = false)
+            DebugLog.log("geo", "denied (background tab) origin=${geolocationOriginForLog(tab, origin)}")
+            return
+        }
+        if (!isForegroundFor(tab)) {
+            answerGeolocationCallback(origin, callback, allow = false)
+            DebugLog.log("geo", "denied (activity not in foreground) origin=${geolocationOriginForLog(tab, origin)}")
+            return
+        }
+        if (origin.isBlank()) {
+            answerGeolocationCallback(origin, callback, allow = false)
+            DebugLog.log("geo", "denied (no origin)")
+            return
+        }
+        if (tab.permissionPromptSuppressed) {
+            answerGeolocationCallback(origin, callback, allow = false)
+            DebugLog.log("geo", "denied (suppressed after refusal) origin=${geolocationOriginForLog(tab, origin)}")
+            return
+        }
+        if (isUserModalPending()) {
+            answerGeolocationCallback(origin, callback, allow = false)
+            DebugLog.log("geo", "denied (another modal is pending: ${pendingModalKinds()}) origin=${geolocationOriginForLog(tab, origin)}")
+            return
+        }
+        val retainAnswers = !tab.secret &&
+            PageFeaturePolicy.permissionOrigin(origin)
+                ?.let { it == PageFeaturePolicy.permissionOrigin(tab.lastCommittedUrl) } == true
+        val entry = PendingGeolocation(tab, origin, callback, retainAnswers = retainAnswers)
+        if (!pendingGeolocation.offer(entry)) {
+            answerGeolocationCallback(origin, callback, allow = false)
+            DebugLog.log("geo", "denied (another request pending) origin=${geolocationOriginForLog(tab, origin)}")
+            return
+        }
+        // The prompt is the user's context now (SEC-155, the
+        // capture rule): a pending popup from this tab must
+        // not decide behind it.
+        tab.expirePopupProbes()
+        showGeolocationPrompt(entry)
+    }
+
+    private fun showGeolocationPrompt(entry: PendingGeolocation) {
+        val origin = PageFeaturePolicy.displayText(entry.origin) ?: "不明なサイト"
+        val message = StringBuilder("$origin が 位置情報 の使用を求めています。許可しますか？")
+        if (entry.tab.secret) {
+            message.append("\n（シークレットタブからの要求です）")
+        }
+        // The approval itself, run only from the post-show
+        // click handler installed below (SEN-345, the capture
+        // prompt's shape).
+        val approve: () -> Unit = {
+            // Idempotent (SEC-172): a second invocation must
+            // not launch a second OS request.
+            val current = pendingGeolocation.peek()
+            if (current === entry && !current.siteApproved) {
+                current.siteApproved = true
+                current.dialog = null
+                val missing = PageFeaturePolicy.missingLocationPermissions(osGrantedPermissions())
+                if (missing.isEmpty()) {
+                    pendingGeolocation.takeIf { it === entry }
+                        ?.let { answerGeolocation(it, allow = true, retain = it.retainAnswers) }
+                } else {
+                    requestPermissions(missing.toTypedArray(), REQ_LOCATION_PERMISSIONS)
+                }
+            }
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("権限の要求")
+            .setMessage(message.toString())
+            .setPositiveButton("許可", null)
+            // The side-effect table is the policy's, shared
+            // with the capture prompt (SitePromptAnswer): a
+            // refusal suppresses re-prompts on the tab AND
+            // may be retained (when this entry retains at
+            // all); a cancel suppresses but is never
+            // retained — it is not an expressed refusal.
+            // Suppressing on normal tabs too is what keeps a
+            // page looping getCurrentPosition from re-raising
+            // this dialog forever when nothing was retained
+            // (v0.54.0 review SEN-R2-1 / SEC-R2-1).
+            .setNegativeButton("拒否") { _, _ ->
+                pendingGeolocation.takeIf { it === entry }?.let {
+                    if (PageFeaturePolicy.sitePromptSuppresses(
+                            PageFeaturePolicy.SitePromptAnswer.REFUSED
+                        )
+                    ) {
+                        it.tab.permissionPromptSuppressed = true
+                    }
+                    answerGeolocation(
+                        it, allow = false,
+                        retain = PageFeaturePolicy.sitePromptRecordsRefusal(
+                            PageFeaturePolicy.SitePromptAnswer.REFUSED
+                        ) && it.retainAnswers,
+                    )
+                }
+            }
+            .setOnCancelListener {
+                pendingGeolocation.takeIf { it === entry }?.let {
+                    if (PageFeaturePolicy.sitePromptSuppresses(
+                            PageFeaturePolicy.SitePromptAnswer.CANCELLED
+                        )
+                    ) {
+                        it.tab.permissionPromptSuppressed = true
+                    }
+                    answerGeolocation(
+                        it, allow = false,
+                        retain = PageFeaturePolicy.sitePromptRecordsRefusal(
+                            PageFeaturePolicy.SitePromptAnswer.CANCELLED
+                        ) && it.retainAnswers,
+                    )
+                }
+            }
+            .create()
+        entry.dialog = dialog
+        try {
+            dialog.show()
+            entry.shownAtMs = armApprovalButton(dialog)
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener {
+                    // SEN-305/SEN-345: an approval inside the
+                    // arm delay is a true no-op; an armed one
+                    // approves and dismisses explicitly
+                    // (SEN-351), so a failure inside approve()
+                    // cannot strand the dialog.
+                    if (!PageFeaturePolicy.approvalArmed(
+                            entry.shownAtMs, android.os.SystemClock.uptimeMillis()
+                        )
+                    ) return@setOnClickListener
+                    try {
+                        approve()
+                    } catch (e: Exception) {
+                        DebugLog.log(
+                            "geo",
+                            "approval failed: ${e.javaClass.simpleName}"
+                        )
+                        // Answer and release here (the capture
+                        // prompt's PER-163 rule): left pending,
+                        // the entry would refuse every later
+                        // prompt through the modal gate.
+                        pendingGeolocation.takeIf { it === entry }
+                            ?.let { answerGeolocation(it, allow = false, retain = false) }
+                    } finally {
+                        dialog.dismiss()
+                    }
+                }
+        } catch (e: Exception) {
+            // No prompt, no pending (SEN-352's shape): dismiss
+            // what is up, answer and release.
+            if (dialog.isShowing) dialog.dismiss()
+            pendingGeolocation.takeIf { it === entry }
+                ?.let { answerGeolocation(it, allow = false, retain = false) }
+        }
+    }
+
+    /**
+     * Answer a pending geolocation entry exactly once and
+     * release it: the dialog comes down and the callback is
+     * invoked with the origin it arrived with. [retain] is the
+     * caller's explicit decision — true only for a user's own
+     * answer on a normal tab's own document (see the section
+     * comment above).
+     */
+    private fun answerGeolocation(entry: PendingGeolocation, allow: Boolean, retain: Boolean) {
+        entry.dialog?.let { if (it.isShowing) it.dismiss() }
+        try {
+            entry.callback.invoke(entry.origin, allow, retain)
+        } catch (_: Exception) {
+            // The requesting WebView may already be gone.
+            DebugLog.log("geo", "answer failed (WebView gone?)")
+        }
+        DebugLog.log(
+            "geo",
+            "answered allow=$allow retain=$retain origin=${geolocationOriginForLog(entry.tab, entry.origin)}"
+        )
+    }
+
+    /** Answer a geolocation callback that never reached the
+     * pending slot (a guard refusal): always a plain no,
+     * never retained. */
+    private fun answerGeolocationCallback(
+        origin: String,
+        callback: android.webkit.GeolocationPermissions.Callback,
+        allow: Boolean
+    ) {
+        try {
+            callback.invoke(origin, allow, false)
+        } catch (_: Exception) {
+            DebugLog.log("geo", "answer failed (WebView gone?)")
+        }
+    }
+
+    private fun geolocationOriginForLog(tab: BrowserTab, origin: String): String =
+        if (tab.secret) "<redacted>" else origin
 
     private data class FullscreenState(
         val tab: BrowserTab,
@@ -11084,6 +12000,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         pendingFilePick.takeIf { it.tab === tab }?.let { answerFilePick(it, null) }
         pendingPermission.takeIf { it.tab === tab }
             ?.let { denyPermission(it, "tab destroyed") }
+        pendingGeolocation.takeIf { it.tab === tab }
+            ?.let { answerGeolocation(it, allow = false, retain = false) }
         pendingDownload.takeIf { it.tab === tab }
             ?.let { it.dialog?.let { d -> if (d.isShowing) d.dismiss() } }
         retireJsDialog(tab)
@@ -11459,6 +12377,11 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // the capture at once.
         pendingPermission.takeIf { it.tab === activeTab && !it.siteApproved }
             ?.let { denyPermission(it, "activity stopped") }
+        // The geolocation entry follows the same rule: one the
+        // user already approved, waiting on the OS answer, is
+        // spared; the OS result handler decides it.
+        pendingGeolocation.takeIf { it.tab === activeTab && !it.siteApproved }
+            ?.let { answerGeolocation(it, allow = false, retain = false) }
         // Fullscreen ends too: its origin toast was spent on
         // entry, and a full-screen page must not be what the
         // user returns to unannounced (SEN-380).
@@ -11493,6 +12416,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // fullscreen, all before the tabs go away.
         pendingFilePick.take()?.let { answerFilePick(it, null) }
         pendingPermission.take()?.let { denyPermission(it, "activity destroyed") }
+        pendingGeolocation.take()?.let { answerGeolocation(it, allow = false, retain = false) }
         pendingDownload.take()
             ?.let { it.dialog?.let { d -> if (d.isShowing) d.dismiss() } }
         // The JS dialog too (SEN-344): the tab teardown below

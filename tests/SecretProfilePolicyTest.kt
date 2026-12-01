@@ -144,6 +144,75 @@ fun main() {
         !SecretProfilePolicy.shouldWipeAfterSecretClose(closedWasSecret = false, remainingSecretTabs = 3)
     )
 
+    // In-place clear stages (SEN-R2-4, extracted v0.54.0):
+    // a name is retired only when EVERY stage ran.
+    check(
+        "stages: all ran completes",
+        SecretProfilePolicy.InPlaceClearStages(
+            storageCleared = true, cacheRequested = true, permissionsCleared = true
+        ).completed
+    )
+    check(
+        "stages: storage miss does not complete",
+        !SecretProfilePolicy.InPlaceClearStages(
+            storageCleared = false, cacheRequested = true, permissionsCleared = true
+        ).completed
+    )
+    check(
+        "stages: cache miss does not complete",
+        !SecretProfilePolicy.InPlaceClearStages(
+            storageCleared = true, cacheRequested = false, permissionsCleared = true
+        ).completed
+    )
+    check(
+        "stages: permissions miss does not complete",
+        !SecretProfilePolicy.InPlaceClearStages(
+            storageCleared = true, cacheRequested = true, permissionsCleared = false
+        ).completed
+    )
+    check(
+        "stages: absent profile counts as completed",
+        SecretProfilePolicy.InPlaceClearStages.NOTHING_TO_ERASE.completed
+    )
+    check(
+        "stages: unreadable profile completes nothing",
+        !SecretProfilePolicy.InPlaceClearStages.UNREADABLE.completed &&
+            !SecretProfilePolicy.InPlaceClearStages.UNREADABLE.cacheRequested
+    )
+
+    // ErasureOutcome folding: completed requires the pending
+    // retries too; cacheHandled reads the cache stage alone
+    // for an in-place clear and is vacuous for a sweep.
+    check(
+        "erasure: stages complete and pending done completes",
+        SecretProfilePolicy.ErasureOutcome.ofStages(
+            pendingDone = true,
+            SecretProfilePolicy.InPlaceClearStages.NOTHING_TO_ERASE
+        ) == SecretProfilePolicy.ErasureOutcome(cacheHandled = true, completed = true)
+    )
+    check(
+        "erasure: stages complete but pending open does not complete",
+        !SecretProfilePolicy.ErasureOutcome.ofStages(
+            pendingDone = false,
+            SecretProfilePolicy.InPlaceClearStages.NOTHING_TO_ERASE
+        ).completed
+    )
+    check(
+        "erasure: cacheHandled follows the cache stage alone",
+        !SecretProfilePolicy.ErasureOutcome.ofStages(
+            pendingDone = true,
+            SecretProfilePolicy.InPlaceClearStages(
+                storageCleared = false, cacheRequested = false, permissionsCleared = false
+            )
+        ).cacheHandled
+    )
+    check(
+        "erasure: sweep result is the pending retries' alone",
+        SecretProfilePolicy.ErasureOutcome.ofSweep(pendingDone = true) ==
+            SecretProfilePolicy.ErasureOutcome(cacheHandled = true, completed = true) &&
+            !SecretProfilePolicy.ErasureOutcome.ofSweep(pendingDone = false).completed
+    )
+
     println("SecretProfilePolicyTest: $checks checks, $failures failures")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
