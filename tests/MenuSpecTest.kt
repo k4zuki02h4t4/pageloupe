@@ -3,13 +3,15 @@ package tests
 import jp.kaleidpixel.pageloupe.MenuSpec
 
 // JVM tests for the browser menu's structure (owner spec,
-// 2026-11-22): the item list's order, labels, entry types and
-// separators, and the fixed footer's buttons. Behavior lives in
-// MainActivity and is covered on device; the renderer's dispatch
-// on the MenuSpec entry types and id enums is exhaustive, so an
-// unwired entry is a compile error rather than a dead row. This
-// suite pins WHAT the menu shows so later feature work cannot
-// silently reorder, rename or reclassify it.
+// 2026-11-22; revised 2026-12-01: the new-tab entries returned
+// at the top and the first group was reordered): the item
+// list's order, labels, entry types and separators, and the
+// fixed footer's buttons. Behavior lives in MainActivity and
+// is covered on device; the renderer's dispatch on the
+// MenuSpec entry types and id enums is exhaustive, so an
+// unwired entry is a compile error rather than a dead row.
+// This suite pins WHAT the menu shows so later feature work
+// cannot silently reorder, rename or reclassify it.
 // Run via the runUnitTests Gradle task.
 
 private var failures = 0
@@ -43,6 +45,7 @@ fun main() {
     check(
         "list structure",
         MenuSpec.ITEMS.map { tag(it) } == listOf(
+            "A", "A", "|",
             "A", "P", "A", "|",
             "A", "A", "A", "C", "C", "|",
             "A", "C", "C", "A", "|",
@@ -52,7 +55,8 @@ fun main() {
     check(
         "list labels",
         MenuSpec.ITEMS.map { labelOf(it) } == listOf(
-            "閲覧履歴", "ダウンロード", "ブックマーク", "",
+            "新しいタブ", "新しいプライベートタブ", "",
+            "ブックマーク", "ダウンロード", "閲覧履歴", "",
             "ページ内検索", "翻訳", "ダイアログの抑止を解除", "デスクトップサイト", "広告ブロック", "",
             "DevTools を開く", "リモートデバッグ", "コンソールログの記録", "コンソールログ書き出し", "",
             "設定", "終了",
@@ -62,11 +66,21 @@ fun main() {
         "action items are the working features",
         MenuSpec.ITEMS.filterIsInstance<MenuSpec.Action>().map { it.id } ==
             listOf(
-                MenuSpec.ActionId.HISTORY, MenuSpec.ActionId.BOOKMARKS, MenuSpec.ActionId.FIND,
+                MenuSpec.ActionId.NEW_TAB, MenuSpec.ActionId.NEW_PRIVATE_TAB,
+                MenuSpec.ActionId.BOOKMARKS, MenuSpec.ActionId.HISTORY, MenuSpec.ActionId.FIND,
                 MenuSpec.ActionId.TRANSLATE, MenuSpec.ActionId.RELEASE_DIALOG_SUPPRESSION,
                 MenuSpec.ActionId.DEVTOOLS, MenuSpec.ActionId.CONSOLE_EXPORT_PAGE,
                 MenuSpec.ActionId.SETTINGS, MenuSpec.ActionId.EXIT,
             )
+    )
+    check(
+        "new tab entries use the plus and glasses icons",
+        MenuSpec.ITEMS.filterIsInstance<MenuSpec.Action>()
+            .first { it.id == MenuSpec.ActionId.NEW_TAB }.icon ==
+            MenuSpec.Icon.PLUS &&
+            MenuSpec.ITEMS.filterIsInstance<MenuSpec.Action>()
+                .first { it.id == MenuSpec.ActionId.NEW_PRIVATE_TAB }.icon ==
+                MenuSpec.Icon.GLASSES
     )
     check(
         "checkbox items are the ON/OFF settings",

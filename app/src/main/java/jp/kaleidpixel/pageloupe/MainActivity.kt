@@ -1164,8 +1164,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         plusIcon.layoutParams = plusIconParams
         plus.addView(plusIcon)
         plus.setOnClickListener {
-            DebugLog.log("tab", "new tab from switcher, secret=$switcherSecretMode")
-            newTab(switcherSecretMode).loadHome()
+            openNewTabFromUi(switcherSecretMode, "switcher")
             hideSwitcher()
         }
         bar.addView(plus)
@@ -2670,6 +2669,12 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * action in MenuSpec without a branch here is a compile
      * error. */
     private fun actionRow(item: MenuSpec.Action, t: BrowserTab): LinearLayout = when (item.id) {
+        MenuSpec.ActionId.NEW_TAB -> menuRow(menuIcon(item.icon), item.label) {
+            hideMenu(); openNewTabFromUi(secret = false, origin = "menu")
+        }
+        MenuSpec.ActionId.NEW_PRIVATE_TAB -> menuRow(menuIcon(item.icon), item.label) {
+            hideMenu(); openNewTabFromUi(secret = true, origin = "menu")
+        }
         MenuSpec.ActionId.HISTORY -> menuRow(menuIcon(item.icon), item.label) {
             hideMenu(); showHistoryPage()
         }
@@ -3178,6 +3183,8 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         MenuSpec.Icon.BOOKMARK_MINUS -> R.drawable.ic_bookmark_minus
         MenuSpec.Icon.MESSAGE_SQUARE_OFF -> R.drawable.ic_message_square_off
         MenuSpec.Icon.SHIELD -> R.drawable.ic_shield
+        MenuSpec.Icon.PLUS -> R.drawable.ic_plus
+        MenuSpec.Icon.GLASSES -> R.drawable.ic_glasses
     }
 
     private fun hideMenu() {
@@ -7325,6 +7332,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * once at the end.
      */
     private fun closeAllTabsAndRestart() {
+        closeFindIfOpen()
         if (dtOpen) closeRealDevTools()
         val hadSecret = tabs.any { it.secret }
         withRestoringTabs {
@@ -7342,6 +7350,21 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     // ---------- Tabs ----------
+
+    /** Creates a tab from a UI entry point (the tab
+     * switcher's + button or the browser menu's new-tab
+     * entries) and opens the start page on it. The find bar
+     * belongs to the tab being left, so it is closed first,
+     * while that tab is still active: its matches are
+     * cleared and its query and count cannot leak onto the
+     * new tab, whose WebView the find input would otherwise
+     * search with the old tab's text (review SEN-1 / SEN-2,
+     * v0.48.0). [origin] names the entry point in the log. */
+    private fun openNewTabFromUi(secret: Boolean, origin: String) {
+        closeFindIfOpen()
+        DebugLog.log("tab", "new tab from $origin, secret=$secret")
+        newTab(secret).loadHome()
+    }
 
     private fun newTab(
         secret: Boolean = activeTab?.secret ?: false,
@@ -8031,6 +8054,17 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         hideKeyboard()
     }
 
+    /** Closes the find bar when it is open. The find bar
+     * belongs to the tab being left, so every path that
+     * replaces the user's tab context (a UI-created tab, an
+     * incoming external tab, the clear-data tab reset) calls
+     * this first, while that tab is still active (review
+     * SEN-3, v0.48.0). Switching to an EXISTING tab is the
+     * deliberate exception: the bar is left as it is there. */
+    private fun closeFindIfOpen() {
+        if (findBar.visibility == View.VISIBLE) closeFind()
+    }
+
     // ---------- Misc ----------
 
     // Retained but currently unreachable: the 2026-11-22 menu
@@ -8603,7 +8637,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (::exportPage.isInitialized) hideExportPage()
         if (::bookmarksPage.isInitialized) hideBookmarksPage()
         hideCustomView()
-        if (findBar.visibility == View.VISIBLE) closeFind()
+        closeFindIfOpen()
     }
 
     /**

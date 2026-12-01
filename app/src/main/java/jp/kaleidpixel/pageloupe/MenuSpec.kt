@@ -47,8 +47,14 @@ package jp.kaleidpixel.pageloupe
  *   adblock-spec.md section 5.1).
  *
  * Items that used to be in the menu but are not in this spec
- * (new tab, reload, about) keep their features; they are simply
- * not menu entries anymore.
+ * (reload, about) keep their features; they are simply not
+ * menu entries anymore.
+ *
+ * Revision (owner spec, 2026-12-01): the new-tab entries
+ * returned to the top of the list as their own group (new
+ * tab, new private tab), and the first content group was
+ * reordered to bookmarks / downloads / history. Everything
+ * below that is unchanged from the 2026-11-22 spec.
  */
 object MenuSpec {
 
@@ -57,9 +63,10 @@ object MenuSpec {
         CODE, MONITOR_SMARTPHONE, FILE_TEXT, FILE_UP, SHARE_2, SETTINGS, POWER,
         MESSAGE_SQUARE_OFF, SHIELD,
         ARROW_LEFT, HOME, ARROW_RIGHT, BOOKMARK_PLUS, BOOKMARK_MINUS,
+        PLUS, GLASSES,
     }
 
-    enum class ActionId { HISTORY, BOOKMARKS, FIND, TRANSLATE, RELEASE_DIALOG_SUPPRESSION, DEVTOOLS, CONSOLE_EXPORT_PAGE, SETTINGS, EXIT }
+    enum class ActionId { NEW_TAB, NEW_PRIVATE_TAB, HISTORY, BOOKMARKS, FIND, TRANSLATE, RELEASE_DIALOG_SUPPRESSION, DEVTOOLS, CONSOLE_EXPORT_PAGE, SETTINGS, EXIT }
     enum class CheckboxId { DESKTOP, AD_BLOCK, REMOTE_DEBUG, CONSOLE_RECORD }
     enum class PlaceholderId { DOWNLOADS }
     enum class FooterId { BACK, HOME, FORWARD, BOOKMARK_TOGGLE, SHARE }
@@ -72,9 +79,12 @@ object MenuSpec {
 
     /** The scrollable list, top to bottom. */
     val ITEMS: List<ListEntry> = listOf(
-        Action(ActionId.HISTORY, "閲覧履歴", Icon.HISTORY),
-        Placeholder(PlaceholderId.DOWNLOADS, "ダウンロード", Icon.DOWNLOAD),
+        Action(ActionId.NEW_TAB, "新しいタブ", Icon.PLUS),
+        Action(ActionId.NEW_PRIVATE_TAB, "新しいプライベートタブ", Icon.GLASSES),
+        Separator,
         Action(ActionId.BOOKMARKS, "ブックマーク", Icon.BOOKMARK),
+        Placeholder(PlaceholderId.DOWNLOADS, "ダウンロード", Icon.DOWNLOAD),
+        Action(ActionId.HISTORY, "閲覧履歴", Icon.HISTORY),
         Separator,
         Action(ActionId.FIND, "ページ内検索", Icon.SEARCH),
         Action(ActionId.TRANSLATE, "翻訳", Icon.LANGUAGES),
