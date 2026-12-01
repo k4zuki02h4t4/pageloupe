@@ -1422,11 +1422,15 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             detachAndDestroyTab(t)
         }
         onSecretTabsClosed(switcherSecretMode, "all secret tabs closed")
-        if (tabs.isEmpty()) {
-            // No tabs left in either mode: exit, like closing
-            // the last tab. The session delete must be on disk
-            // before the process can die, or the closed tabs
-            // would come back on the next cold start.
+        if (TabClosePolicy.shouldExitAfterClose(tabs.map { it.secret })) {
+            // No normal tab remains, so the app exits, like
+            // closeTab: when every tab is gone, and when only
+            // secret tabs remain (owner decision, 2026-12-02,
+            // v0.52.0). The session delete (or the remaining
+            // secret tabs' session) must be on disk before
+            // the process can die, or the closed tabs would
+            // come back on the next cold start: save and
+            // flush first.
             saveTabSession()
             sessionWriter.flush()
             finish()
@@ -7697,20 +7701,27 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         val wasActive = activeTab === t
         tabs.remove(t)
         // The saved session follows the close like every other
-        // state change (single writer, in order); when this was
-        // the last tab, closeTab's empty branch flushes the
-        // delete before finishing.
+        // state change (single writer, in order); when no
+        // normal tab remains after this close, closeTab's exit
+        // branch flushes the save before finishing.
         saveTabSession()
         pageContainer.removeView(t.webView)
         beforeTabDestroyed(t)
         t.destroy()
         onSecretTabsClosed(t.secret, "last secret tab closed")
-        if (tabs.isEmpty()) {
-            // Closing the last tab (across both modes) exits
-            // the app. The session delete queued by the save
-            // above must be on disk before the process can die,
-            // or the closed tab would come back on the next
-            // cold start: flush the writer's queue first.
+        if (TabClosePolicy.shouldExitAfterClose(tabs.map { it.secret })) {
+            // No normal tab remains, so the app exits: when
+            // every tab is gone (the older all-closed exit),
+            // and when only secret tabs remain (owner
+            // decision, 2026-12-02, v0.52.0) — closing the
+            // last normal tab never falls through to a
+            // secret tab. The secret tabs stay in the
+            // session saved above (the next launch opens a
+            // fresh normal tab, per the launch landing
+            // rule). The save queued above must be on disk
+            // before the process can die, or the closed tab
+            // would come back on the next cold start: flush
+            // the writer's queue first.
             sessionWriter.flush()
             finish()
             return
