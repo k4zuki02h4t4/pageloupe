@@ -89,9 +89,10 @@ object MenuTogglePolicy {
     }
 
     /** What a session owes when the activity itself is
-     * going away (the menu's Exit item, onDestroy): no
-     * reload and no recreate, only the durable halves. */
-    data class DestroyPlan(
+     * going away or leaving the foreground (the menu's
+     * Exit item, onDestroy, onStop): no reload and no
+     * recreate, only the durable halves. */
+    data class DurablePlan(
         /** The ad-block engine must hear the final setting. */
         val reflectAdBlock: Boolean,
         /** The remote-debug desire must be written to the
@@ -99,14 +100,16 @@ object MenuTogglePolicy {
         val writeRemoteDebug: Boolean,
     )
 
-    /** The destroy settle's decision (review round 3,
-     * SEN-R3-1: kept here, with tests, instead of being
-     * re-derived in the activity). */
-    fun settleForDestroy(
+    /** The durable-only settle's decision (review
+     * round 3, SEN-R3-1: kept here, with tests, instead
+     * of being re-derived in the activity). Named
+     * settleForDestroy until v0.55.1, when onStop joined
+     * its callers. */
+    fun settleDurableOnly(
         open: ToggleState,
         now: ToggleState,
         remoteAlreadyApplied: Boolean,
-    ): DestroyPlan = DestroyPlan(
+    ): DurablePlan = DurablePlan(
         reflectAdBlock = open.adBlock != now.adBlock,
         writeRemoteDebug = !remoteAlreadyApplied && open.remoteDebug != now.remoteDebug,
     )

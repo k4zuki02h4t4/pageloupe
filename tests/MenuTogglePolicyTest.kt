@@ -138,32 +138,32 @@ fun main() {
         ) == MenuTogglePolicy.SettlePlan(false, desktopReload),
     )
 
-    // The destroy settle owes only the durable halves.
+    // The durable-only settle owes only the durable halves.
     check(
-        "destroy with no flips owes nothing",
-        MenuTogglePolicy.settleForDestroy(base, base, false) ==
-            MenuTogglePolicy.DestroyPlan(false, false),
+        "durable-only with no flips owes nothing",
+        MenuTogglePolicy.settleDurableOnly(base, base, false) ==
+            MenuTogglePolicy.DurablePlan(false, false),
     )
     check(
-        "destroy reflects an adBlock flip",
-        MenuTogglePolicy.settleForDestroy(base, base.copy(adBlock = true), false)
+        "durable-only reflects an adBlock flip",
+        MenuTogglePolicy.settleDurableOnly(base, base.copy(adBlock = true), false)
             .reflectAdBlock,
     )
     check(
-        "destroy writes a remote flip",
-        MenuTogglePolicy.settleForDestroy(base, base.copy(remoteDebug = true), false)
+        "durable-only writes a remote flip",
+        MenuTogglePolicy.settleDurableOnly(base, base.copy(remoteDebug = true), false)
             .writeRemoteDebug,
     )
     check(
-        "destroy does not rewrite an applied remote flip",
-        !MenuTogglePolicy.settleForDestroy(base, base.copy(remoteDebug = true), true)
+        "durable-only does not rewrite an applied remote flip",
+        !MenuTogglePolicy.settleDurableOnly(base, base.copy(remoteDebug = true), true)
             .writeRemoteDebug,
     )
     check(
-        "destroy ignores desktop and console flips",
-        MenuTogglePolicy.settleForDestroy(
+        "durable-only ignores desktop and console flips",
+        MenuTogglePolicy.settleDurableOnly(
             base, base.copy(desktop = true, consoleRecord = true), false,
-        ) == MenuTogglePolicy.DestroyPlan(false, false),
+        ) == MenuTogglePolicy.DurablePlan(false, false),
     )
 
     // Return-from-another-page: the document counts as the

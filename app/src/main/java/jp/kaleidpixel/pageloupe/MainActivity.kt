@@ -3141,11 +3141,16 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
 
     /** Apply a remote-debugging value: the setting, the
      * process-wide debugging switch, and a rebuild of every
-     * tab's WebView so the new state applies everywhere.
-     * Since v0.55.0 the only caller is the browser menu's
-     * close (the checkbox itself only records the desired
-     * value while the menu is open — the rebuild would
-     * destroy the very tab the open menu's rows belong to). */
+     * tab's WebView. The switch itself is process-wide and
+     * takes the setting at once; the rebuild replaces the
+     * tabs built under the old value so their surrounding
+     * state follows together. Since v0.55.0 the callers
+     * are the browser menu session's settles (the checkbox
+     * itself only records the desired value while the menu
+     * is open — the rebuild would destroy the very tab the
+     * open menu's rows belong to). The durable-only settle
+     * (Exit, onDestroy, onStop) writes the setting and the
+     * switch without the rebuild. */
     private fun applyRemoteDebugToggle(newValue: Boolean) {
         if (Settings.remoteDebug() == newValue) return
         // Recreating every tab WebView would silently kill the live
@@ -3155,7 +3160,9 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (dtOpen) closeRealDevTools()
         Settings.setRemoteDebug(newValue)
         applyWebContentsDebugging()
-        // Recreate tab WebViews so the new debugging state applies everywhere.
+        // Recreate tab WebViews so the tabs built under the
+        // old value are replaced (the flag above already
+        // applies process-wide on its own).
         recreateTabsPreservingUrls()
     }
 
@@ -3621,7 +3628,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // The app is going away, but the session's
             // recorded flips are still owed their durable
             // form (round 2, SEC-2).
-            settleMenuSessionForDestroy()
+            settleMenuSessionDurableOnly()
             finish()
         }
     }
@@ -4217,42 +4224,50 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         }
     }
 
-    /** The settle for the paths where the activity itself
-     * is going away — the menu's Exit item and onDestroy
-     * (review round 2, SEN-R2-1 / SEC-2): the reload and
-     * the recreate halves are meaningless while everything
-     * is being torn down, but the recorded halves are still
-     * owed in their durable form. The ad-block engine hears
-     * the final setting (it outlives the activity in this
-     * process), and a remote-debug desire is written to the
-     * setting and the process-wide flag at once — the next
-     * onCreate applies it to fresh WebViews — so an OFF
-     * flip is never lost to a destroy. */
-    private fun settleMenuSessionForDestroy() {
-        val session = menuSession ?: return
+    /** The durable-only settle for the paths where the
+     * activity is going away or leaving the foreground —
+     * the menu's Exit item, onDestroy (review round 2,
+     * SEN-R2-1 / SEC-2), and onStop (v0.55.1): the reload
+     * and the recreate halves are not paid on these paths,
+     * but the recorded halves are still owed in their
+     * durable form. The ad-block engine hears the final
+     * setting (it outlives the activity in this process),
+     * and a remote-debug desire is written to the setting
+     * and the process-wide flag at once — fresh WebViews
+     * pick it up, and the flag itself is process-wide, so
+     * an OFF flip is real from that moment — so an OFF
+     * flip is never lost to a destroy or a stop. Returns
+     * whether the ad-block engine was reflected, so a
+     * caller that stays on screen (onStop) can repaint
+     * with it; the destroy callers ignore it. */
+    private fun settleMenuSessionDurableOnly(): Boolean {
+        val session = menuSession ?: return false
         val now = currentMenuToggleState(session)
         menuSession = null
-        val plan = MenuTogglePolicy.settleForDestroy(
+        val plan = MenuTogglePolicy.settleDurableOnly(
             session.open, now, session.remoteApplied,
         )
-        reflectMenuAdBlockEngine(session, needed = plan.reflectAdBlock)
+        val reflected =
+            reflectMenuAdBlockEngine(session, needed = plan.reflectAdBlock)
         if (plan.writeRemoteDebug) {
             Settings.setRemoteDebug(now.remoteDebug)
             applyWebContentsDebugging()
         }
+        return reflected
     }
 
     /** Hand the session's ad-block flip to the engine,
      * once: plain flips during the session write the
      * setting only (PER-1), so the engine hears the final
      * value from exactly one of the defer, the settle, or
-     * the destroy settle — whichever comes first. Whether
-     * a reflection is owed is the caller's decision (the
-     * settle compares against its snapshot, the destroy
-     * settle asks MenuTogglePolicy.settleForDestroy), so
-     * the judgement lives in exactly one place per path
-     * (review round 4, SEN-R4-3); this only owns the
-     * once-guard. Returns whether it reflected now. */
+     * the durable-only settle — whichever comes first.
+     * Whether a reflection is owed is the caller's
+     * decision (the settle compares against its snapshot,
+     * the durable-only settle asks
+     * MenuTogglePolicy.settleDurableOnly), so the judgement
+     * lives in exactly one place per path (review round 4,
+     * SEN-R4-3); this only owns the once-guard. Returns
+     * whether it reflected now. */
     private fun reflectMenuAdBlockEngine(
         session: MenuToggleSession,
         needed: Boolean,
@@ -12857,6 +12872,39 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // (SEN-382): the app does not let a capture outlive
         // the foreground.
         activeTab?.let { stopMediaCapture(it) }
+        // A menu session that is still open settles its
+        // durable halves here (v0.55.1, owner decision on
+        // review round 3's SEC Q-1 of v0.55.0): the menu
+        // closes and the ad-block reflection and the
+        // remote-debug write are paid, so an OFF flip never
+        // lingers unapplied while the app is away — the
+        // process-wide debugging flag is the single writer's
+        // (applyWebContentsDebugging) and takes the setting
+        // at once, no rebuild needed for the OFF to be real.
+        // The reload and the recreate are NOT paid here
+        // (review round 1, SEN-1 / SEC-1 / SEN-2 / SEC-2):
+        // they are the halves the destroy paths already
+        // drop, and paying them from a stop could undo this
+        // very onStop's capture stop (a reload discards the
+        // pending about:blank) or load pages unseen. Paying
+        // only durable halves touches no document, so this
+        // block has no ordering constraint against the
+        // retirements around it. A deferred session is left
+        // alone: its halves were already paid when the menu
+        // closed into the page, and the return reload stays
+        // owed to that page's hide hook. If the DevTools
+        // panel is open, the flag stays on for the length
+        // of this block (the switch reads remoteDebug ||
+        // dtOpen); the closeRealDevTools below reapplies
+        // it to the settled value within the same onStop.
+        val stopSession = menuSession
+        if (stopSession != null && !stopSession.deferred) {
+            hideMenu()
+            if (settleMenuSessionDurableOnly()) {
+                refreshAdBlockButton()
+                refreshAdBlockSection()
+            }
+        }
         // The DevTools session is a live bridge into every tab; it
         // ends when the app leaves the foreground rather than
         // lingering in the background.
@@ -12868,7 +12916,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // A menu session still open at destroy time owes
         // its durable halves (v0.55.0, round 2 SEN-R2-1):
         // pay them before any teardown below.
-        settleMenuSessionForDestroy()
+        settleMenuSessionDurableOnly()
         // The debounced history flush captures this Activity
         // (PER-11): cancel it and flush synchronously, so a
         // destroyed instance cannot write its stale store
