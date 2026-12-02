@@ -921,7 +921,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             ::historyPage.isInitialized && historyPage.visibility == View.VISIBLE -> hideHistoryPage()
             dtOpen -> closeRealDevTools()
             findBar.visibility == View.VISIBLE -> closeFind()
-            menuScrim.visibility == View.VISIBLE -> hideMenu()
+            menuScrim.visibility == View.VISIBLE -> closeMenuWithToggleApply()
             ::tabMenuPanel.isInitialized && tabMenuPanel.visibility == View.VISIBLE -> hideTabMenu()
             switcher.visibility == View.VISIBLE -> hideSwitcher()
             activeTab?.webView?.canGoBack() == true -> {
@@ -2006,7 +2006,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         menuScrim = View(this)
         menuScrim.setBackgroundColor(Colors.SCRIM)
         menuScrim.visibility = View.GONE
-        menuScrim.setOnClickListener { hideMenu() }
+        menuScrim.setOnClickListener { closeMenuWithToggleApply() }
         root.addView(menuScrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         menuSheet = LinearLayout(this)
@@ -2398,6 +2398,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     private fun openRealDevTools(reconnect: Boolean = false) {
+        // A bare hideMenu is safe here (review round 3,
+        // SEN-R3-2): every caller is either the menu's own
+        // DevTools row — which settles the menu session
+        // first — or UI the menu's scrim covers while the
+        // menu is open (the toolbar button, the panel's
+        // reload button), so no live session can be
+        // stranded by this; the showMenu backstop would
+        // settle a leaked one regardless.
         hideMenu()
         DebugLog.log("devtools", "open (reconnect=$reconnect) url=${debugUrl(activeTab)}")
         // Decided BEFORE dtOpen is touched, from whether a session
@@ -3131,14 +3139,20 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
 
-    private fun toggleRemoteDebug() {
-        hideMenu()
+    /** Apply a remote-debugging value: the setting, the
+     * process-wide debugging switch, and a rebuild of every
+     * tab's WebView so the new state applies everywhere.
+     * Since v0.55.0 the only caller is the browser menu's
+     * close (the checkbox itself only records the desired
+     * value while the menu is open — the rebuild would
+     * destroy the very tab the open menu's rows belong to). */
+    private fun applyRemoteDebugToggle(newValue: Boolean) {
+        if (Settings.remoteDebug() == newValue) return
         // Recreating every tab WebView would silently kill the live
         // DevTools session (its target WebView is destroyed too), so
         // an open panel is closed first -- with its export -- exactly
         // as when the inspected tab is closed.
         if (dtOpen) closeRealDevTools()
-        val newValue = !Settings.remoteDebug()
         Settings.setRemoteDebug(newValue)
         applyWebContentsDebugging()
         // Recreate tab WebViews so the new debugging state applies everywhere.
@@ -3222,7 +3236,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * 48dp tall, 20dp icon, 14sp label, optional checkbox right
      * (the row carries checkbox semantics, so TalkBack reads
      * the state). */
-    private fun menuRow(iconRes: Int, label: String, checked: Boolean? = null, enabled: Boolean = true, action: () -> Unit): LinearLayout {
+    private fun menuRow(iconRes: Int, label: String, checked: Boolean? = null, enabled: Boolean = true, checkUpdater: (((Boolean) -> Unit) -> Unit)? = null, action: () -> Unit): LinearLayout {
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
@@ -3249,14 +3263,133 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             box.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             row.addView(box)
             Ui.applyCheckboxSemantics(row, checked)
+            // Rows that stay on screen across a flip (the
+            // browser menu's checkbox rows since v0.55.0)
+            // receive the repaint callback: icon, tint and
+            // the checkbox semantics move together, exactly
+            // as a fresh render would paint them.
+            checkUpdater?.invoke { newChecked ->
+                box.setImageResource(if (newChecked) R.drawable.ic_square_check else R.drawable.ic_square)
+                box.setColorFilter(if (newChecked) Colors.PRIMARY else Colors.ON_SURFACE_VARIANT)
+                Ui.applyCheckboxSemantics(row, newChecked)
+            }
         }
         if (enabled) row.setOnClickListener { action() }
         return row
     }
 
+    /** A browser-menu checkbox row (v0.55.0): the menu
+     * stays open on a flip, so the box repaints in place.
+     * [onFlip] runs the flip and returns the value the box
+     * must show, or null when it closed the menu itself
+     * (a dialog flow) and there is nothing left to repaint.
+     * The repaint indirection through menuRow's
+     * checkUpdater lives in this one place only (review
+     * round 1, SEN-5); the callback is captured while the
+     * row is being built, before it can be clicked. */
+    private fun menuCheckRow(
+        iconRes: Int,
+        label: String,
+        initialChecked: Boolean,
+        onFlip: () -> Boolean?,
+    ): LinearLayout {
+        var repaint: ((Boolean) -> Unit)? = null
+        return menuRow(
+            iconRes, label, checked = initialChecked,
+            checkUpdater = { repaint = it },
+        ) {
+            val value = onFlip()
+            if (value != null) repaint?.invoke(value)
+        }
+    }
+
+    // -- The menu session's checkbox toggles (v0.55.0) -----
+    //
+    // Checkbox items no longer close the menu. While it is
+    // open, flips land where they are cheap (the desktop
+    // flag and UA, the ad-block and console-recording
+    // settings) or are only recorded (remote debugging,
+    // whose apply recreates every tab's WebView, and the
+    // ad-block engine reflection, which reloads and decodes
+    // the compiled filter set); what the displayed page is
+    // owed is decided by MenuTogglePolicy.settle from the
+    // snapshot taken here, and paid when the session ends:
+    // at once when the menu closes, or, when the close
+    // leads into another page, when the user returns from
+    // it (see applyDeferredMenuTogglesIfReturned).
+
+    /** One menu session's toggle bookkeeping. The whole
+     * state lives in this one value so it can only move as
+     * a unit (review round 1, SEN-3). */
+    private class MenuToggleSession(
+        /** The tab the menu was opened over. */
+        val tab: BrowserTab,
+        /** The four checkbox values when the menu opened. */
+        val open: MenuTogglePolicy.ToggleState,
+        /** Remote debugging as the menu's checkbox shows
+         * it: the desired value, applied only when the
+         * session settles. */
+        var remoteChecked: Boolean,
+    ) {
+        /** The close led into another page and the settle
+         * is waiting for the return. */
+        var deferred: Boolean = false
+
+        /** The tab's URL when the settle was deferred: the
+         * return reloads only if the tab still shows that
+         * document (MenuTogglePolicy.shouldReloadOnReturn). */
+        var urlAtDefer: String? = null
+
+        /** The remote-debug half was already applied — at
+         * the defer into another page, which keeps only the
+         * reload waiting (review round 2, SEC-3) — so the
+         * settle must not apply it twice. */
+        var remoteApplied: Boolean = false
+
+        /** The ad-block engine already heard this session's
+         * flip — at the defer, ahead of a remote apply whose
+         * recreated tabs must load under the final snapshot
+         * (review round 3, PER-R3-1) — so the settle must
+         * not reflect it twice. */
+        var adBlockReflected: Boolean = false
+    }
+
+    /** The live menu session, or null while no menu is up. */
+    private var menuSession: MenuToggleSession? = null
+
     private fun showMenu() {
         expireActiveTabPopupProbes()
+        // Backstop (review round 2, SEN-R2-4 / PER-6): a
+        // session should never outlive its menu — every
+        // close path settles it — but if one somehow leaked
+        // (a deferred return whose page closed without its
+        // hide hook running), settle it now rather than
+        // overwriting it silently below. A leaked deferred
+        // session settles by the return rule; anything else
+        // drops only its reload.
+        menuSession?.let { leftover ->
+            if (leftover.deferred) {
+                settleMenuSession(
+                    documentSame = MenuTogglePolicy.shouldReloadOnReturn(
+                        leftover.urlAtDefer, leftover.tab.currentUrl,
+                    ),
+                )
+            } else {
+                settleMenuSession(documentSame = false)
+            }
+        }
         val t = activeTab ?: return
+        val remoteNow = Settings.remoteDebug()
+        menuSession = MenuToggleSession(
+            tab = t,
+            open = MenuTogglePolicy.ToggleState(
+                desktop = t.desktopMode,
+                adBlock = Settings.adBlockOn(this),
+                remoteDebug = remoteNow,
+                consoleRecord = Settings.consoleLogRecording(this),
+            ),
+            remoteChecked = remoteNow,
+        )
         menuList.removeAllViews()
         for (entry in MenuSpec.ITEMS) {
             val row: View? = when (entry) {
@@ -3340,19 +3473,23 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * error. */
     private fun actionRow(item: MenuSpec.Action, t: BrowserTab): LinearLayout = when (item.id) {
         MenuSpec.ActionId.NEW_TAB -> menuRow(menuIcon(item.icon), item.label) {
-            hideMenu(); openNewTabFromUi(secret = false, origin = "menu")
+            // The settle reloads the tab being left behind
+            // on purpose (review round 1, SEN-8): it is
+            // still the displayed site at close time, and
+            // nothing else would ever refresh it.
+            closeMenuWithToggleApply(); openNewTabFromUi(secret = false, origin = "menu")
         }
         MenuSpec.ActionId.NEW_PRIVATE_TAB -> menuRow(menuIcon(item.icon), item.label) {
-            hideMenu(); openNewTabFromUi(secret = true, origin = "menu")
+            closeMenuWithToggleApply(); openNewTabFromUi(secret = true, origin = "menu")
         }
         MenuSpec.ActionId.HISTORY -> menuRow(menuIcon(item.icon), item.label) {
-            hideMenu(); showHistoryPage()
+            hideMenu(); showHistoryPage(); deferMenuSessionIfShown(historyPage)
         }
         MenuSpec.ActionId.BOOKMARKS -> menuRow(menuIcon(item.icon), item.label) {
-            hideMenu(); showBookmarksPage()
+            hideMenu(); showBookmarksPage(); deferMenuSessionIfShown(bookmarksPage)
         }
         MenuSpec.ActionId.FIND -> menuRow(menuIcon(item.icon), item.label) {
-            hideMenu(); openFind()
+            closeMenuWithToggleApply(); openFind()
         }
         MenuSpec.ActionId.TRANSLATE -> {
             // Rendering reads the state without creating a
@@ -3381,8 +3518,14 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 enabled = !t.homeDisplayed &&
                     TranslatePlan.isTranslatableUrl(t.lastCommittedUrl)
             ) {
-                hideMenu()
-                translatorFor(t).toggle()
+                closeMenuWithToggleApply()
+                // Re-resolve after the close: settling a
+                // remote-debug flip recreates the tabs, and
+                // the row's captured tab is destroyed then
+                // (the release branch below follows the same
+                // rule for the same reason).
+                val cur = activeTab ?: return@menuRow
+                translatorFor(cur).toggle()
             }
         }
         MenuSpec.ActionId.RELEASE_DIALOG_SUPPRESSION -> {
@@ -3406,7 +3549,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
                 enabled = origin != null &&
                     t.jsDialogFlood.isUserSuppressed(origin)
             ) {
-                hideMenu()
+                closeMenuWithToggleApply()
                 // Resolve at tap time (PER-127's snapshot
                 // rule), against the tab on screen NOW: the
                 // page may have moved while the menu was up,
@@ -3447,8 +3590,20 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             if (dtOpen) MenuSpec.DEVTOOLS_CLOSE_LABEL else item.label,
             enabled = dtOpen || !BrowserTab.isHomeUrl(t.currentUrl)
         ) {
-            hideMenu()
-            if (dtOpen) closeRealDevTools() else openRealDevTools()
+            // The intent is read BEFORE the close settles
+            // the toggles: settling a remote-debug flip
+            // closes an open panel itself (its WebViews are
+            // being recreated), so deciding from dtOpen
+            // afterwards could re-open what the user asked
+            // to close. Each call is then made only if the
+            // state still calls for it.
+            val wasOpen = dtOpen
+            closeMenuWithToggleApply()
+            if (wasOpen) {
+                if (dtOpen) closeRealDevTools()
+            } else {
+                if (!dtOpen) openRealDevTools()
+            }
         }
         MenuSpec.ActionId.CONSOLE_EXPORT_PAGE -> menuRow(
             menuIcon(item.icon), item.label,
@@ -3457,41 +3612,85 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // small directory listing, taken as the menu opens.
             enabled = RecordedLogs.count(this) > 0
         ) {
-            hideMenu(); showExportPage()
+            hideMenu(); showExportPage(); deferMenuSessionIfShown(exportPage)
         }
         MenuSpec.ActionId.SETTINGS -> menuRow(menuIcon(item.icon), item.label) {
-            hideMenu(); showSettingsPage()
+            hideMenu(); showSettingsPage(); deferMenuSessionIfShown(settingsPage)
         }
         MenuSpec.ActionId.EXIT -> menuRow(menuIcon(item.icon), item.label) {
+            // The app is going away, but the session's
+            // recorded flips are still owed their durable
+            // form (round 2, SEC-2).
+            settleMenuSessionForDestroy()
             finish()
         }
     }
 
-    /** One CHECKBOX entry's row: the checkbox reflects the live
-     * state, and tapping runs the same toggle (with the same
-     * side effects) as before the menu restructure. Exhaustive
-     * over CheckboxId. */
+    /** One CHECKBOX entry's row. Since v0.55.0 a tap flips
+     * the value and repaints the row's checkbox WITHOUT
+     * closing the menu; what the flip owes the displayed
+     * page is settled when the menu closes (see the menu
+     * session fields above showMenu). The one exception is
+     * an ad-block flip whose flow needs its consent /
+     * initialization dialog: that closes the menu first,
+     * exactly as before. Exhaustive over CheckboxId. */
     private fun checkboxRow(item: MenuSpec.Checkbox, t: BrowserTab): LinearLayout = when (item.id) {
-        MenuSpec.CheckboxId.DESKTOP -> menuRow(
-            menuIcon(item.icon), item.label, checked = t.desktopMode
+        MenuSpec.CheckboxId.DESKTOP -> menuCheckRow(
+            menuIcon(item.icon), item.label, t.desktopMode,
         ) {
-            hideMenu(); t.setDesktopMode(!t.desktopMode); saveTabSession()
+            // Flag and UA settings now; the reload is the
+            // settle's business (setDesktopMode's load half
+            // runs there, via reloadForDesktopMode).
+            val newValue = !t.desktopMode
+            t.applyDesktopMode(newValue)
+            saveTabSession()
+            newValue
         }
-        MenuSpec.CheckboxId.AD_BLOCK -> menuRow(
-            menuIcon(item.icon), item.label, checked = Settings.adBlockOn(this)
+        MenuSpec.CheckboxId.AD_BLOCK -> menuCheckRow(
+            menuIcon(item.icon), item.label, Settings.adBlockOn(this),
         ) {
-            hideMenu()
-            onAdBlockGlobalToggle()
+            if (adBlockFlipShowsDialog()) {
+                // The first-ON consent flow, or ON with
+                // consent but no compiled set (the init
+                // dialog): the flow owns the screen, so close
+                // first — settling any earlier flips of this
+                // session — and run it as before.
+                closeMenuWithToggleApply()
+                onAdBlockGlobalToggle()
+                null
+            } else {
+                // A plain flip: the setting only. The engine
+                // hears the final value once, when the
+                // session settles (review round 1, PER-1:
+                // reflecting per tap would reload and decode
+                // the compiled set on every flip under the
+                // open menu).
+                val newValue = !Settings.adBlockOn(this)
+                Settings.setAdBlockOn(this, newValue)
+                newValue
+            }
         }
-        MenuSpec.CheckboxId.REMOTE_DEBUG -> menuRow(
-            menuIcon(item.icon), item.label, checked = Settings.remoteDebug()
-        ) {
-            toggleRemoteDebug()
+        MenuSpec.CheckboxId.REMOTE_DEBUG -> {
+            val session = menuSession
+            menuCheckRow(
+                menuIcon(item.icon), item.label,
+                session?.remoteChecked ?: Settings.remoteDebug(),
+            ) {
+                // Record the desired value only: applying
+                // recreates every tab's WebView, which the
+                // open menu cannot survive. The settle
+                // applies it (applyRemoteDebugToggle).
+                if (session == null) {
+                    Settings.remoteDebug()
+                } else {
+                    session.remoteChecked = !session.remoteChecked
+                    session.remoteChecked
+                }
+            }
         }
-        MenuSpec.CheckboxId.CONSOLE_RECORD -> menuRow(
-            menuIcon(item.icon), item.label, checked = Settings.consoleLogRecording(this)
+        MenuSpec.CheckboxId.CONSOLE_RECORD -> menuCheckRow(
+            menuIcon(item.icon), item.label, Settings.consoleLogRecording(this),
         ) {
-            hideMenu()
             val newValue = !Settings.consoleLogRecording(this)
             Settings.setConsoleLogRecording(this, newValue)
             // No recorder.clear() here: a fresh open clears
@@ -3499,6 +3698,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             // wipe the in-progress recording when the user flips
             // OFF -> ON mid-session. Nothing else to prepare: the
             // recordings folder is created on the first write.
+            newValue
         }
     }
 
@@ -3747,21 +3947,49 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             MenuSpec.FooterId.BACK -> b.apply {
                 setOnClickListener {
                     val t = activeTab ?: return@setOnClickListener
-                    hideMenu()
-                    if (t.webView.canGoBack()) { t.noteUserNavigation(); t.webView.goBack() }
+                    if (t.webView.canGoBack()) {
+                        // Navigating: the fresh load reflects
+                        // the session's reload half, so that
+                        // half is dropped — but the settle
+                        // still runs, because a remote-debug
+                        // flip is owed on every session end
+                        // (v0.55.0, round 1 SEN-1). Settling
+                        // can recreate the tab (losing its
+                        // history — the recreate's standing
+                        // cost), so the navigation re-resolves
+                        // the tab and re-checks.
+                        hideMenu(); settleMenuSession(documentSame = false)
+                        val cur = activeTab ?: return@setOnClickListener
+                        if (cur.webView.canGoBack()) {
+                            cur.noteUserNavigation(); cur.webView.goBack()
+                        }
+                    } else {
+                        closeMenuWithToggleApply()
+                    }
                 }
             }
             MenuSpec.FooterId.HOME -> b.apply {
                 setOnClickListener {
-                    val t = activeTab ?: return@setOnClickListener
-                    hideMenu(); t.noteUserNavigation(); t.loadHome()
+                    if (activeTab == null) return@setOnClickListener
+                    // Home always navigates: same rule as
+                    // BACK / FORWARD above.
+                    hideMenu(); settleMenuSession(documentSame = false)
+                    val cur = activeTab ?: return@setOnClickListener
+                    cur.noteUserNavigation(); cur.loadHome()
                 }
             }
             MenuSpec.FooterId.FORWARD -> b.apply {
                 setOnClickListener {
                     val t = activeTab ?: return@setOnClickListener
-                    hideMenu()
-                    if (t.webView.canGoForward()) { t.noteUserNavigation(); t.webView.goForward() }
+                    if (t.webView.canGoForward()) {
+                        hideMenu(); settleMenuSession(documentSame = false)
+                        val cur = activeTab ?: return@setOnClickListener
+                        if (cur.webView.canGoForward()) {
+                            cur.noteUserNavigation(); cur.webView.goForward()
+                        }
+                    } else {
+                        closeMenuWithToggleApply()
+                    }
                 }
             }
             MenuSpec.FooterId.SHARE -> b.apply {
@@ -3802,7 +4030,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             DebugLog.log("share", "share skipped (page not shareable)")
             return
         }
-        hideMenu()
+        closeMenuWithToggleApply()
         val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(android.content.Intent.EXTRA_TEXT, payload.text)
@@ -3860,6 +4088,211 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private fun hideMenu() {
         menuScrim.visibility = View.GONE
         menuSheet.visibility = View.GONE
+    }
+
+    /** Close the menu and settle its checkbox session now
+     * (v0.55.0): the standard close for the scrim, the back
+     * key, and every item that does not lead into another
+     * page. The tab still shows the document the flips were
+     * made over, so it counts as the same document. */
+    private fun closeMenuWithToggleApply() {
+        hideMenu()
+        settleMenuSession(documentSame = true)
+    }
+
+    /** Defer the live session's settle until the user
+     * returns from the page the menu just opened into
+     * (bookmarks, history, settings, the export page) — see
+     * [applyDeferredMenuTogglesIfReturned]. Called AFTER
+     * the page is shown, and only a page that actually
+     * became visible defers: a page whose show was skipped
+     * must not leave a stale deferral behind for a later,
+     * unrelated page hide to pick up (review round 1, Q-1). */
+    private fun deferMenuSessionIfShown(page: View) {
+        val session = menuSession ?: return
+        if (page.visibility != View.VISIBLE) return
+        session.deferred = true
+        session.urlAtDefer = session.tab.currentUrl
+        // The ad-block engine hears a plain flip here, not
+        // at the return (review round 3, PER-R3-1): the
+        // remote apply below recreates the tabs, and their
+        // loads must run under the final snapshot rather
+        // than the one from when the menu opened. It also
+        // means a navigation picked from the page ahead
+        // loads under the final value. The shield button
+        // and the settings section repaint with it, so the
+        // visible state never lags the engine while the
+        // page is up (review round 4, PER-R4-1).
+        if (reflectMenuAdBlockEngine(
+                session,
+                needed = session.open.adBlock != Settings.adBlockOn(this),
+            )
+        ) {
+            refreshAdBlockButton()
+            refreshAdBlockSection()
+        }
+        // Only the reload waits for the return (review
+        // round 2, SEC-3): the reason remote debugging was
+        // recorded instead of applied — its apply destroys
+        // the tab the open menu belongs to — no longer
+        // holds once the menu is closed, and leaving an OFF
+        // flip unapplied for as long as the user browses
+        // other pages would keep WebView debugging live
+        // behind a checkbox that reads off. The apply
+        // recreates the tabs under the page; the deferred
+        // settle then finds the session tab rebuilt, and
+        // its reload half drops on its own.
+        if (!session.remoteApplied &&
+            session.open.remoteDebug != session.remoteChecked
+        ) {
+            session.remoteApplied = true
+            applyRemoteDebugToggle(session.remoteChecked)
+        }
+    }
+
+    /** The session's current toggle values, read the same
+     * way the snapshot was taken — except remote debugging,
+     * whose live value during the session is the recorded
+     * desire, not the (not yet applied) setting. */
+    private fun currentMenuToggleState(
+        session: MenuToggleSession,
+    ): MenuTogglePolicy.ToggleState = MenuTogglePolicy.ToggleState(
+        desktop = session.tab.desktopMode,
+        adBlock = Settings.adBlockOn(this),
+        remoteDebug = session.remoteChecked,
+        consoleRecord = Settings.consoleLogRecording(this),
+    )
+
+    /** End the menu session and pay what its flips owe, per
+     * MenuTogglePolicy.settle. [documentSame] says whether
+     * the session tab still shows the document the flips
+     * were made over; when it does not — a navigation
+     * replaced it, or another tab is taking the foreground
+     * — that load (or the incoming tab's own) already
+     * reflects the flips, so the reload half is dropped.
+     * The remote-debug half is never dropped (review round
+     * 1, SEN-1 / SEC-1): no page load reflects it, and
+     * losing an OFF flip would leave WebView debugging
+     * enabled after the user unchecked it. */
+    private fun settleMenuSession(documentSame: Boolean) {
+        val session = menuSession ?: return
+        val now = currentMenuToggleState(session)
+        menuSession = null
+        val tab = session.tab
+        val plan = MenuTogglePolicy.settle(
+            session.open, now,
+            tabReady = tab === activeTab && tabs.contains(tab),
+            homeDisplayed = tab.homeDisplayed,
+            documentSame = documentSame,
+            remoteAlreadyApplied = session.remoteApplied,
+        )
+        DebugLog.log(
+            "menu",
+            "toggle settle: remote=${plan.applyRemoteDebug} reload=${plan.reload}",
+        )
+        // A plain ad-block flip during the session wrote
+        // the setting only (PER-1): the engine hears the
+        // final value once — here, or already at the defer
+        // (PER-R3-1), whose site repainted the button and
+        // the section with it — before any reload or
+        // rebuild below puts it to work.
+        if (reflectMenuAdBlockEngine(
+                session, needed = session.open.adBlock != now.adBlock,
+            )
+        ) {
+            refreshAdBlockButton()
+            refreshAdBlockSection()
+        }
+        if (plan.applyRemoteDebug) {
+            applyRemoteDebugToggle(now.remoteDebug)
+            return
+        }
+        // A reload kind other than NONE implies the tab was
+        // ready and the document the same (settle's own
+        // rules), so the tab is safe to reload here.
+        when (plan.reload) {
+            MenuTogglePolicy.ReloadKind.DESKTOP -> tab.reloadForDesktopMode()
+            MenuTogglePolicy.ReloadKind.PAGE -> tab.webView.reload()
+            MenuTogglePolicy.ReloadKind.NONE -> {}
+        }
+    }
+
+    /** The settle for the paths where the activity itself
+     * is going away — the menu's Exit item and onDestroy
+     * (review round 2, SEN-R2-1 / SEC-2): the reload and
+     * the recreate halves are meaningless while everything
+     * is being torn down, but the recorded halves are still
+     * owed in their durable form. The ad-block engine hears
+     * the final setting (it outlives the activity in this
+     * process), and a remote-debug desire is written to the
+     * setting and the process-wide flag at once — the next
+     * onCreate applies it to fresh WebViews — so an OFF
+     * flip is never lost to a destroy. */
+    private fun settleMenuSessionForDestroy() {
+        val session = menuSession ?: return
+        val now = currentMenuToggleState(session)
+        menuSession = null
+        val plan = MenuTogglePolicy.settleForDestroy(
+            session.open, now, session.remoteApplied,
+        )
+        reflectMenuAdBlockEngine(session, needed = plan.reflectAdBlock)
+        if (plan.writeRemoteDebug) {
+            Settings.setRemoteDebug(now.remoteDebug)
+            applyWebContentsDebugging()
+        }
+    }
+
+    /** Hand the session's ad-block flip to the engine,
+     * once: plain flips during the session write the
+     * setting only (PER-1), so the engine hears the final
+     * value from exactly one of the defer, the settle, or
+     * the destroy settle — whichever comes first. Whether
+     * a reflection is owed is the caller's decision (the
+     * settle compares against its snapshot, the destroy
+     * settle asks MenuTogglePolicy.settleForDestroy), so
+     * the judgement lives in exactly one place per path
+     * (review round 4, SEN-R4-3); this only owns the
+     * once-guard. Returns whether it reflected now. */
+    private fun reflectMenuAdBlockEngine(
+        session: MenuToggleSession,
+        needed: Boolean,
+    ): Boolean {
+        if (!needed || session.adBlockReflected) return false
+        session.adBlockReflected = true
+        AdBlockEngine.onSettingsChanged(this)
+        return true
+    }
+
+    /** A tap on a history or bookmark entry is a
+     * navigation: settle a deferred menu session the way
+     * the footer navigation does — the reload half is
+     * dropped (the navigation's own load reflects the
+     * flips) and the rest is paid — BEFORE the page hides,
+     * because the hide's return hook would otherwise
+     * settle it under the return rule while the URL has
+     * not changed yet, paying a reload the navigation
+     * immediately overwrites (review round 4, SEN-R4-2). */
+    private fun settleDeferredMenuSessionForNavigation() {
+        val session = menuSession ?: return
+        if (!session.deferred) return
+        settleMenuSession(documentSame = false)
+    }
+
+    /** The return half of the deferred settle, called at
+     * the end of every full-screen page's hide: once
+     * nothing is open any more, the session settles — with
+     * the document counting as the same only if the tab
+     * still shows the URL it showed when the menu closed
+     * into the page. */
+    private fun applyDeferredMenuTogglesIfReturned() {
+        val session = menuSession ?: return
+        if (!session.deferred) return
+        if (isAnyOverlayVisible()) return
+        settleMenuSession(
+            documentSame = MenuTogglePolicy.shouldReloadOnReturn(
+                session.urlAtDefer, session.tab.currentUrl,
+            ),
+        )
     }
 
     // ---------- History, saved tabs and clear data (SEN-154) ----------
@@ -4361,14 +4794,21 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     private fun toggleBookmark(t: BrowserTab) {
         val url = t.currentUrl
         if (!isWebLink(url) || BrowserTab.isHomeUrl(url)) return
+        // Title and icon are read BEFORE the close (review
+        // round 1, SEN-4): settling the menu session can
+        // recreate the tab (a remote-debug flip), and the
+        // bookmark must carry the page the user was looking
+        // at, not whatever the rebuilt tab later holds.
+        val title = if (TitleAttribution.belongs(t.titleUrl, url)) t.title else ""
+        val icon = t.favicon?.takeIf { t.faviconUrl == url }
         if (!storesReady) {
             // A toggle against the pre-load store would be
             // lost when the loaded store lands (SEN-17). The
             // window is the load itself; the tap is ignored.
-            hideMenu()
+            closeMenuWithToggleApply()
             return
         }
-        hideMenu()
+        closeMenuWithToggleApply()
         val existing = bookmarkStore.findByUrl(url)
         if (existing != null) {
             bookmarkStore.removeBookmark(existing.id)
@@ -4380,8 +4820,6 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
             ).show()
             return
         }
-        val title = if (TitleAttribution.belongs(t.titleUrl, url)) t.title else ""
-        val icon = t.favicon?.takeIf { t.faviconUrl == url }
         val result = bookmarkStore.addBookmark(
             title, url, BookmarkStore.ROOT_ID, System.currentTimeMillis(), false,
         )
@@ -4421,6 +4859,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (bookmarksPage.findFocus() != null) moveFocusToSink()
         hideKeyboard()
         bookmarksPage.visibility = View.GONE
+        applyDeferredMenuTogglesIfReturned()
     }
 
     /** Back inside the bookmark page peels one layer at a
@@ -4610,6 +5049,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         row.addView(menu)
         row.setOnClickListener {
             val entry = holder.entry ?: return@setOnClickListener
+            settleDeferredMenuSessionForNavigation()
             hideBookmarksPage()
             val t = activeTab ?: newTab()
             t.noteUserNavigation()
@@ -5810,6 +6250,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         if (historyPage.findFocus() != null) moveFocusToSink()
         hideKeyboard()
         historyPage.visibility = View.GONE
+        applyDeferredMenuTogglesIfReturned()
     }
 
     /** One row of the history list: a day header or an entry. */
@@ -5925,6 +6366,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         row.addView(del)
         row.setOnClickListener {
             val entry = holder.entry ?: return@setOnClickListener
+            settleDeferredMenuSessionForNavigation()
             hideHistoryPage()
             val t = activeTab ?: newTab()
             // The URL comes from saved state, not from typing:
@@ -6595,6 +7037,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
 
     private fun hideExportPage() {
         exportPage.visibility = View.GONE
+        applyDeferredMenuTogglesIfReturned()
     }
 
     /** Rebuilds the destination row and the file list from the
@@ -6992,6 +7435,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // never outlives it.
         if (::sitePermissionsPage.isInitialized) hideSitePermissionsPage()
         settingsPage.visibility = View.GONE
+        applyDeferredMenuTogglesIfReturned()
     }
 
     /**
@@ -7353,6 +7797,19 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     // ---------- Ad blocking (spec adblock-spec.md section 5) ----------
+
+    /** Whether flipping the switch from its current state
+     * would run a dialog flow — the first-ON consent, or
+     * the initialization dialog when consent exists but no
+     * compiled set was ever built — rather than a plain
+     * flip. This mirrors [onAdBlockGlobalToggle]'s own
+     * branches and must move with them (review round 1,
+     * SEN-6): the browser menu asks because a dialog flow
+     * closes the menu first, while a plain flip now keeps
+     * it open (v0.55.0). */
+    private fun adBlockFlipShowsDialog(): Boolean =
+        !Settings.adBlockOn(this) &&
+            !(Settings.adBlockConsentGiven(this) && AdBlockEngine.hasCompiledSet(this))
 
     /** The global switch, shared by the menu item and the
      * settings row. OFF is immediate. ON goes through the
@@ -9916,7 +10373,17 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
      * on top of the new page, looking like its own display.
      */
     private fun closeOverlaysForIncomingTab() {
+        // An incoming tab takes the foreground. A menu
+        // session settles here with its reload half dropped
+        // (the display it belonged to is being replaced; the
+        // incoming tab is created after this, under the
+        // settled state) — but a recorded remote-debug flip
+        // still applies, because no page load reflects it
+        // (v0.55.0, round 1 SEN-1 / SEC-1). The settle runs
+        // before the page hides below, whose return hooks
+        // then find no session left to settle twice.
         hideMenu()
+        settleMenuSession(documentSame = false)
         hideSwitcher()
         if (::historyPage.isInitialized) hideHistoryPage()
         if (::clearDataPage.isInitialized) hideClearDataPage()
@@ -12270,7 +12737,7 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
         // a new aspect: the thumbnails no longer match the
         // viewports (review round 2, SEN-16).
         for (t in tabs) t.thumbnailDirty = true
-        if (::menuSheet.isInitialized && menuSheet.visibility == View.VISIBLE) hideMenu()
+        if (::menuSheet.isInitialized && menuSheet.visibility == View.VISIBLE) closeMenuWithToggleApply()
         if (::dtPanel.isInitialized) {
             // Clamp the CHOSEN height only. Applying it here
             // would use the pre-rotation column height; the
@@ -12398,6 +12865,10 @@ class MainActivity : Activity(), BrowserTab.Listener, PageTranslator.Host {
     }
 
     override fun onDestroy() {
+        // A menu session still open at destroy time owes
+        // its durable halves (v0.55.0, round 2 SEN-R2-1):
+        // pay them before any teardown below.
+        settleMenuSessionForDestroy()
         // The debounced history flush captures this Activity
         // (PER-11): cancel it and flush synchronously, so a
         // destroyed instance cannot write its stale store

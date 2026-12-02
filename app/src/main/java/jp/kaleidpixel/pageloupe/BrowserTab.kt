@@ -2237,10 +2237,30 @@ class BrowserTab(
 
     fun setDesktopMode(on: Boolean) {
         if (desktopMode == on) return
+        applyDesktopMode(on)
+        reloadForDesktopMode()
+    }
+
+    /**
+     * The flag and the UA / viewport settings of
+     * [setDesktopMode], WITHOUT the load: the browser menu
+     * flips the mode while it stays open (v0.55.0) and owes
+     * the page its reload only when the menu closes, so the
+     * two halves are callable apart. Every other caller
+     * wants the load and uses [setDesktopMode].
+     */
+    fun applyDesktopMode(on: Boolean) {
+        if (desktopMode == on) return
         desktopMode = on
         webView.settings.userAgentString = if (on) desktopUa else mobileUa
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = on
+    }
+
+    /** The load half of [setDesktopMode]: the start page is
+     * generated content (reload() cannot re-derive it), any
+     * other page simply reloads. */
+    fun reloadForDesktopMode() {
         if (isHomeUrl(currentUrl)) loadHome() else if (currentUrl.isNotBlank()) webView.reload()
     }
 
